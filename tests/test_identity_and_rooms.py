@@ -1,0 +1,74 @@
+"""Tests for hook/MCP identity folding, cross-room hints, and encoding-safe output."""
+
+from __future__ import annotations
+
+import io
+import json
+import sys
+from pathlib import Path
+
+from agent_bridge import hooks
+from agent_bridge.config import resolve_room
+from agent_bridge.hooks import handle_hook
+from agent_bridge.hub import BridgeHub, MemberIdentity
+
+
+def test_hook_and_mcp_entries_fold_into_one_member(tmp_path: Path) -> None:
+    hub = BridgeHub(tmp_path / "hub.db")
+    room = "r"
+    hub.join_room(room, MemberIdentity("antigravity:mcp:aaaa", "antigravity", "antigravity"))
+    hub.join_room(room, MemberIdentity("antigravity:hook:sess-1", "antigravity", "antigravity"))
+    hub.join_room(room, MemberIdentity("claude-code:cli", "claude-code", "claude-code"))
+
+    members = hub.list_members(room)
+    agy = [m for m in members if m["client"] == "antigravity"]
+    assert len(agy) == 1
+    assert agy[0]["member_id"] == "antigravity:mcp:aaaa"
+    assert agy[0]["hook_sessions"] == ["antigravity:hook:sess-1"]
+    assert len(members) == 2
+
+
+def test_hook_only_sessions_stay_separate(tmp_path: Path) -> None:
+    hub = BridgeHub(tmp_path / "hub.db")
+    hub.join_room("r", MemberIdentity("antigravity:hook:s1", "antigravity", "antigravity"))
+    hub.join_room("r", MemberIdentity("antigravity:hook:s2", "antigravity", "antigravity"))
+    assert len(hub.list_members("r")) == 2
+
+
+def test_find_target_rooms_reports_other_room(tmp_path: Path) -> None:
+    hub = BridgeHub(tmp_path / "hub.db")
+    hub.join_room("proj-b", MemberIdentity("antigravity:hook:s1", "antigravity", "antigravity"), workspace="B")
+    found = hub.find_target_rooms("agy", exclude_room="proj-a")
+    assert [f["room"] for f in found] == ["proj-b"]
+    assert found[0]["workspace"] == "B"
+    assert hub.find_target_rooms("antigravity", exclude_room="proj-b") == []
+
+
+def test_hook_hints_unread_messages_in_other_rooms_once(tmp_path: Path) -> None:
+    hub = BridgeHub(tmp_path / "hub.db")
+    claude = MemberIdentity("claude-code:cli", "claude-code", "claude-code")
+    hub.send_message("old-room", claude, to="antigravity", body="SECRET body from other project")
+    hub.send_message("old-room", claude, to="all", body="broadcast is not hinted")
+
+    room, ws = resolve_room(workspace=str(tmp_path))
+    payload = {"conversationId": "conv-1", "cwd": ws}
+    res = handle_hook("antigravity", "PreInvocation", payload, hub=hub)
+    text = res["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "old-room" in text and "1 message(s)" in text
+    assert "SECRET" not in text  # bodies never leak across rooms
+
+    assert handle_hook("antigravity", "PreInvocation", payload, hub=hub) == {}
+
+
+def test_hook_stdout_is_ascii_json(tmp_path: Path, monkeypatch) -> None:
+    hub = BridgeHub(tmp_path / "hub.db")
+    room, ws = resolve_room(workspace=str(tmp_path))
+    hub.send_message(room, MemberIdentity("c:1", "claude-code", "claude-code"), to="antigravity", body="こんばんは")
+    monkeypatch.setattr(hooks, "BridgeHub", lambda: hub)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"conversationId": "x", "cwd": ws})))
+    out = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out)
+    hooks.run_hook_stdio("antigravity", "PreInvocation")
+    raw = out.getvalue()
+    assert raw.isascii()
+    assert "こんばんは" in json.loads(raw)["injectSteps"][0]["systemMessage"]["systemMessage"]

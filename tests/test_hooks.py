@@ -1,0 +1,233 @@
+"""Tests for Antigravity and Claude Code auto-trigger hooks."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from agent_bridge.config import resolve_room
+from agent_bridge.hooks import handle_hook
+from agent_bridge.hub import BridgeHub, MemberIdentity
+
+
+def test_antigravity_preinvocation_and_deduplication(tmp_path: Path) -> None:
+    hub = BridgeHub(tmp_path / "hub.db")
+    room, ws = resolve_room(workspace=str(tmp_path))
+    claude = MemberIdentity("claude:1", "claude-code", "claude-code")
+    hub.send_message(room, claude, to="antigravity", body="Check login.py line 42", files=["login.py"])
+
+    payload = {
+        "conversationId": "conv-abc",
+        "cwd": ws,
+        "hookEventName": "PreInvocation",
+    }
+    res1 = handle_hook("antigravity", "PreInvocation", payload, hub=hub)
+    assert "injectSteps" in res1
+    msg_text = res1["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "Check login.py line 42" in msg_text
+    assert "login.py" in msg_text
+
+    # Passive presence registered automatically
+    assert hub.is_target_online(room, "antigravity")
+
+    # Second invocation in same session must NOT re-inject the same message
+    res2 = handle_hook("antigravity", "PreInvocation", payload, hub=hub)
+    assert res2 == {}
+
+
+def test_antigravity_stop_hook_auto_trigger_and_guards(tmp_path: Path) -> None:
+    hub = BridgeHub(tmp_path / "hub.db")
+    room, ws = resolve_room(workspace=str(tmp_path))
+    claude = MemberIdentity("claude:1", "claude-code", "claude-code")
+
+    # FYI message (expect_reply=False) should NOT block Stop
+    hub.send_message(room, claude, to="antigravity", body="Just an FYI", expect_reply=False)
+    stop_payload = {
+        "conversationId": "conv-stop",
+        "cwd": ws,
+        "terminationReason": "NO_TOOL_CALL",
+        "lastUserInput": "Run build",
+        "continuationActive": False,
+    }
+    assert handle_hook("antigravity", "Stop", stop_payload, hub=hub) == {}
+
+    # Consultation requiring reply SHOULD trigger decision="continue"
+    hub.send_message(room, claude, to="antigravity", body="Can you verify the UI?", expect_reply=True)
+    res = handle_hook("antigravity", "Stop", stop_payload, hub=hub)
+    assert res["decision"] == "continue"
+    assert "Can you verify the UI?" in res["reason"]
+
+    # USER_CANCELED must NEVER be blocked even if new message arrives
+    hub.send_message(room, claude, to="antigravity", body="Another ping", expect_reply=True)
+    canceled_payload = dict(stop_payload, terminationReason="USER_CANCELED")
+    assert handle_hook("antigravity", "Stop", canceled_payload, hub=hub) == {}
+
+
+def test_claude_code_hooks_prompt_and_stop(tmp_path: Path) -> None:
+    hub = BridgeHub(tmp_path / "hub.db")
+    room, ws = resolve_room(workspace=str(tmp_path))
+    agy = MemberIdentity("agy:1", "antigravity", "antigravity")
+    hub.send_message(room, agy, to="claude-code", body="UI screenshot looks clipped")
+
+    prompt_payload = {"session_id": "sess-1", "cwd": ws, "prompt": "continue"}
+    res = handle_hook("claude-code", "UserPromptSubmit", prompt_payload, hub=hub)
+    assert res["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit"
+    assert "UI screenshot looks clipped" in res["hookSpecificOutput"]["additionalContext"]
+
+    # New message arrives while Claude is working -> Stop hook blocks stop
+    hub.send_message(room, agy, to="claude-code", body="Also check padding on mobile", expect_reply=True)
+    stop_payload = {"session_id": "sess-1", "cwd": ws, "stop_hook_active": False}
+    stop_res = handle_hook("claude-code", "Stop", stop_payload, hub=hub)
+    assert stop_res["decision"] == "block"
+    assert "Also check padding on mobile" in stop_res["reason"]
+
+    # When stop_hook_active=True, never block again (loop guard)
+    hub.send_message(room, agy, to="claude-code", body="One more thing", expect_reply=True)
+    active_stop = {"session_id": "sess-1", "cwd": ws, "stop_hook_active": True}
+    assert handle_hook("claude-code", "Stop", active_stop, hub=hub) == {}
+
+
+def test_hook_silent_after_mcp_inbox_marks_read(tmp_path: Path) -> None:
+    hub = BridgeHub(tmp_path / "hub.db")
+    room, ws = resolve_room(workspace=str(tmp_path))
+    agy = MemberIdentity("agy:1", "antigravity", "antigravity")
+    hub.send_message(room, agy, to="claude-code", body="Already read via MCP")
+
+    # Claude MCP reads it
+    msgs = hub.get_inbox(room, client="claude-code", name="claude-code", member_id="claude:mcp:1")
+    assert len(msgs) == 1
+
+    # Subsequent Claude hook must see nothing pending
+    res = handle_hook(
+        "claude-code",
+        "UserPromptSubmit",
+        {"session_id": "sess-2", "cwd": ws, "prompt": "hi"},
+        hub=hub,
+    )
+    assert res == {}
+
+
+def test_antigravity_auto_wait_hint_fires_once_when_peer_online(tmp_path: Path) -> None:
+    hub = BridgeHub(tmp_path / "hub.db")
+    room, ws = resolve_room(workspace=str(tmp_path))
+
+    # No peer online -> no auto-wait hint
+    payload_1 = {"conversationId": "conv-wait-1", "cwd": ws, "hookEventName": "SessionStart"}
+    assert handle_hook("antigravity", "SessionStart", payload_1, hub=hub) == {}
+
+    # Peer comes online -> fires once
+    claude = MemberIdentity("claude-code:mcp:1", "claude-code", "claude-code")
+    hub.join_room(room, claude, workspace=ws, status="active")
+    res1 = handle_hook("antigravity", "PreInvocation", payload_1, hub=hub)
+    assert "injectSteps" in res1
+    hint_text = res1["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "claude-code" in hint_text
+    assert "agent-bridge wait" in hint_text
+
+    # Same session should NOT be nudged again
+    assert handle_hook("antigravity", "PreInvocation", payload_1, hub=hub) == {}
+
+    # New session when a live waiter is already running -> suppressed
+    waiter = MemberIdentity("antigravity:wait", "antigravity", "antigravity")
+    hub.join_room(room, waiter, workspace=ws, status="waiting")
+    payload_2 = {"conversationId": "conv-wait-2", "cwd": ws, "hookEventName": "SessionStart"}
+    assert handle_hook("antigravity", "SessionStart", payload_2, hub=hub) == {}
+
+
+def _age_message(hub: BridgeHub, message_id: int, seconds: float) -> None:
+    import time
+
+    with hub._connect() as conn:
+        conn.execute(
+            "UPDATE messages SET created_at = ? WHERE id = ?",
+            (time.time() - seconds, message_id),
+        )
+
+
+def test_stall_notice_reports_seen_but_unanswered(tmp_path: Path) -> None:
+    hub = BridgeHub(tmp_path / "hub.db")
+    room, ws = resolve_room(workspace=str(tmp_path))
+    claude = MemberIdentity("claude-code:mcp:1", "claude-code", "claude-code")
+    agy = MemberIdentity("antigravity:mcp:1", "antigravity", "antigravity")
+    hub.join_room(room, agy, workspace=ws)
+
+    sent = hub.send_message(room, claude, to="antigravity", body="Please review hub.py")
+    msg_id = sent["message"]["id"]
+    payload = {"session_id": "sess-1", "cwd": ws}
+
+    # Fresh message: nothing to report yet.
+    assert hub.get_awaiting_replies(room, sender_client="claude-code") == []
+
+    _age_message(hub, msg_id, 400)
+    stalled = hub.get_awaiting_replies(room, sender_client="claude-code")
+    assert [s["id"] for s in stalled] == [msg_id]
+    assert stalled[0]["state"] == "unseen"
+    assert stalled[0]["target_online"] is True
+
+    # Antigravity reads it (e.g. its wait listener fired) but never replies.
+    hub.get_inbox(room, client="antigravity", member_id=agy.member_id)
+    stalled = hub.get_awaiting_replies(room, sender_client="claude-code")
+    assert stalled[0]["state"] == "seen_no_reply"
+
+    res = handle_hook("claude-code", "UserPromptSubmit", payload, hub=hub)
+    ctx = res["hookSpecificOutput"]["additionalContext"]
+    assert "Peer reply overdue" in ctx
+    assert f"#{msg_id}" in ctx
+    assert "permission prompt" in ctx
+
+    # Shown once per session and state.
+    assert handle_hook("claude-code", "UserPromptSubmit", payload, hub=hub) == {}
+
+    # A reply in the thread clears it.
+    hub.send_message(
+        room, agy, to="claude-code", body="LGTM", thread_id=sent["message"]["thread_id"], kind="reply"
+    )
+    assert hub.get_awaiting_replies(room, sender_client="claude-code") == []
+
+
+def test_stall_notice_ignores_fyi_and_can_be_disabled(tmp_path: Path, monkeypatch) -> None:
+    hub = BridgeHub(tmp_path / "hub.db")
+    room, ws = resolve_room(workspace=str(tmp_path))
+    claude = MemberIdentity("claude-code:mcp:1", "claude-code", "claude-code")
+    fyi = hub.send_message(room, claude, to="antigravity", body="FYI only", expect_reply=False)
+    _age_message(hub, fyi["message"]["id"], 400)
+    assert hub.get_awaiting_replies(room, sender_client="claude-code") == []
+
+    ask = hub.send_message(room, claude, to="antigravity", body="Question?")
+    _age_message(hub, ask["message"]["id"], 400)
+    monkeypatch.setenv("AGENT_BRIDGE_STALL_SECONDS", "0")
+    res = handle_hook("claude-code", "UserPromptSubmit", {"session_id": "s", "cwd": ws}, hub=hub)
+    assert "Peer reply overdue" not in str(res)
+
+
+def test_stall_notice_escalates_from_unseen_to_seen(tmp_path: Path) -> None:
+    hub = BridgeHub(tmp_path / "hub.db")
+    room, ws = resolve_room(workspace=str(tmp_path))
+    claude = MemberIdentity("claude-code:mcp:1", "claude-code", "claude-code")
+    sent = hub.send_message(room, claude, to="antigravity", body="ping")
+    _age_message(hub, sent["message"]["id"], 400)
+    payload = {"session_id": "sess-1", "cwd": ws}
+
+    first = handle_hook("claude-code", "UserPromptSubmit", payload, hub=hub)
+    assert "not delivered yet" in first["hookSpecificOutput"]["additionalContext"]
+
+    hub.get_inbox(room, client="antigravity", member_id="antigravity:wait")
+    second = handle_hook("claude-code", "UserPromptSubmit", payload, hub=hub)
+    assert "permission prompt" in second["hookSpecificOutput"]["additionalContext"]
+
+
+def test_stall_broadcast_ignores_sender_side_reads_and_presence(tmp_path: Path) -> None:
+    hub = BridgeHub(tmp_path / "hub.db")
+    room, ws = resolve_room(workspace=str(tmp_path))
+    claude = MemberIdentity("claude-code:mcp:1", "claude-code", "claude-code")
+    other_claude = MemberIdentity("claude-code:mcp:2", "claude-code", "claude-code")
+    hub.join_room(room, claude, workspace=ws)
+    hub.join_room(room, other_claude, workspace=ws)
+    sent = hub.send_message(room, claude, to="all", body="anyone?")
+    _age_message(hub, sent["message"]["id"], 400)
+
+    # Another Claude Code session reading the broadcast is not the peer seeing it.
+    hub.get_inbox(room, client="claude-code", member_id=other_claude.member_id)
+    stalled = hub.get_awaiting_replies(room, sender_client="claude-code")
+    assert stalled[0]["state"] == "unseen"
+    # Only Claude Code sessions are online, so no peer can pick up the broadcast.
+    assert stalled[0]["target_online"] is False

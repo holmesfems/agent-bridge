@@ -1,0 +1,382 @@
+"""Auto-trigger lifecycle hook handlers for Antigravity and Claude Code."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+from typing import Any
+
+from .config import (
+    DEFAULT_STALL_SECONDS,
+    DEFAULT_STOP_HOOK_MAX_CONTINUES,
+    get_env_float,
+    get_env_int,
+    normalize_client,
+    resolve_room,
+)
+from .hub import BridgeHub, MemberIdentity
+
+
+def _extract_workspace(payload: dict[str, Any]) -> str | None:
+    cwd = payload.get("cwd")
+    if isinstance(cwd, str) and cwd.strip():
+        return cwd.strip()
+    ws_paths = payload.get("workspacePaths")
+    if isinstance(ws_paths, list):
+        for item in ws_paths:
+            if isinstance(item, str) and item.strip():
+                return item.strip()
+    return None
+
+
+def _extract_session_id(client: str, payload: dict[str, Any]) -> str:
+    for key in ("conversationId", "session_id", "sessionId"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return f"{client}-default"
+
+
+def _format_messages_notice(room: str, messages: list[dict[str, Any]], *, for_stop: bool) -> str:
+    lines = [
+        f"[agent-bridge] {len(messages)} new peer message(s) in room '{room}':"
+    ]
+    for msg in messages:
+        files_note = f" | files: {', '.join(msg['files'])}" if msg.get("files") else ""
+        reply_hint = "reply expected" if msg.get("expect_reply") else "FYI"
+        lines.append(
+            f"- #{msg['id']} from {msg['from_name']} ({msg['from_client']}) "
+            f"[kind={msg['kind']}, thread={msg['thread_id']}, turn={msg['turn']}/{msg['max_turns']}, {reply_hint}]"
+            f"{files_note}"
+        )
+        body = str(msg.get("body", "")).strip()
+        if len(body) > 1500:
+            body = body[:1500] + "\n... (truncated; call bridge_inbox for full text)"
+        lines.append(f"  {body}")
+
+    if for_stop:
+        lines.append(
+            "Action required: Review the message(s) above (verify any claims against actual files/code), "
+            f"mark read via bridge_inbox(room='{room}'), and reply using bridge_send with the same thread_id."
+        )
+    else:
+        lines.append(
+            f"Tip: Call bridge_inbox(room='{room}') to mark as read and bridge_send to respond. "
+            "Always verify peer claims against actual files before presenting them as fact."
+        )
+    return "\n".join(lines)
+
+
+def _format_elsewhere_notice(hints: list[dict[str, Any]]) -> str:
+    lines = ["[agent-bridge] You have unread direct messages in other rooms (sent while you were elsewhere):"]
+    for h in hints:
+        ws = f" (workspace: {h['workspace']})" if h.get("workspace") else ""
+        lines.append(f"- room '{h['room']}'{ws}: {h['count']} message(s)")
+    lines.append(
+        "These belong to a different workspace. Mention them to the user, and read them with "
+        "bridge_inbox(room=...) only if they are relevant to the current work."
+    )
+    return "\n".join(lines)
+
+
+def _format_duration(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    if seconds < 120:
+        return f"{seconds}s"
+    if seconds < 7200:
+        return f"{seconds // 60}min"
+    return f"{seconds // 3600}h"
+
+
+def _format_stall_notice(room: str, stalled: list[dict[str, Any]]) -> str:
+    lines = [f"[agent-bridge] Peer reply overdue in room '{room}':"]
+    for item in stalled:
+        waited = _format_duration(item["waiting_seconds"])
+        if item["seen"]:
+            status = (
+                f"they saw it {_format_duration(item['seen_seconds_ago'])} ago but have not replied "
+                "(possibly stuck on a permission prompt or waiting for user input)"
+            )
+        elif not item.get("target_online"):
+            status = "not delivered yet and the peer looks offline"
+        else:
+            status = "not picked up yet (peer is online but has no listener running or is mid-task)"
+        lines.append(
+            f"- #{item['id']} to {item['to']} (thread={item['thread_id']}), waiting {waited}: {status}"
+        )
+        if item.get("body_preview"):
+            lines.append(f"  \"{item['body_preview']}\"")
+    lines.append(
+        "Tell the user so they can check the peer's window (approve a pending prompt, or relaunch it with "
+        "bridge_launch). Do not resend the same message automatically."
+    )
+    return "\n".join(lines)
+
+
+def _stall_notice(hub: BridgeHub, room: str, client: str, session_key: str) -> str:
+    threshold = get_env_float("AGENT_BRIDGE_STALL_SECONDS", DEFAULT_STALL_SECONDS)
+    if threshold <= 0:
+        return ""
+    stalled = hub.get_awaiting_replies(room, sender_client=client, older_than_seconds=threshold)
+    fresh = [s for s in stalled if hub.claim_stall_notice_once(s["id"], session_key=session_key, state=s["state"])]
+    if not fresh:
+        return ""
+    return _format_stall_notice(room, fresh)
+
+
+def _format_auto_wait_hint(room: str, peers: list[dict[str, Any]]) -> str:
+    peer_labels = sorted({str(p.get("name") or p.get("client") or "peer") for p in peers})
+    return (
+        f"[agent-bridge] Active peer(s) online in room '{room}' ({', '.join(peer_labels)}), "
+        "and no background wait listener is running. "
+        "Start a background `agent-bridge wait --client antigravity --timeout 1800` task "
+        "(per your agent-bridge rules) so incoming peer messages wake this conversation automatically."
+    )
+
+
+def _injection_notice(
+    hub: BridgeHub,
+    room: str,
+    client: str,
+    session_key: str,
+    event: str,
+    *,
+    include_auto_wait_hint: bool = False,
+) -> str:
+    """Build the notice for turn-start hooks: pending messages here + pointers to other rooms."""
+    pending = hub.get_hook_pending(
+        room,
+        client=client,
+        session_key=session_key,
+        event=event,
+        require_expect_reply=False,
+        mark_delivered=True,
+    )
+    hints = hub.get_unread_elsewhere(client=client, session_key=session_key, exclude_room=room)
+    parts: list[str] = []
+    if pending:
+        parts.append(_format_messages_notice(room, pending, for_stop=False))
+    if hints:
+        parts.append(_format_elsewhere_notice(hints))
+    stall = _stall_notice(hub, room, client, session_key)
+    if stall:
+        parts.append(stall)
+    if include_auto_wait_hint:
+        peers = hub.list_online_peers(room, exclude_client=client)
+        if peers and hub.get_active_waiter(room, client) is None:
+            if hub.claim_wait_hint_once(room, session_key=session_key):
+                parts.append(_format_auto_wait_hint(room, peers))
+    return "\n\n".join(parts)
+
+
+def handle_hook(
+    client: str,
+    event: str,
+    payload: dict[str, Any],
+    *,
+    hub: BridgeHub | None = None,
+) -> dict[str, Any]:
+    """Process a hook event payload and return the client-specific stdout JSON dict."""
+    norm_client = normalize_client(client)
+    bridge_hub = hub or BridgeHub()
+
+    workspace = _extract_workspace(payload)
+    room, resolved_ws = resolve_room(workspace=workspace)
+    session_id = _extract_session_id(norm_client, payload)
+    session_key = f"{norm_client}:{session_id}"
+
+    # Passively register / refresh presence so peers immediately know this agent is online.
+    member_id = f"{norm_client}:hook:{session_id}"
+    bridge_hub.join_room(
+        room,
+        MemberIdentity(member_id=member_id, client=norm_client, name=norm_client),
+        workspace=resolved_ws,
+        status="active",
+    )
+
+    if norm_client == "antigravity":
+        return _handle_antigravity_hook(bridge_hub, room, session_key, event, payload)
+    if norm_client == "claude-code":
+        return _handle_claude_hook(bridge_hub, room, session_key, event, payload)
+    return {}
+
+
+def _handle_antigravity_hook(
+    hub: BridgeHub,
+    room: str,
+    session_key: str,
+    event: str,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    if event in ("SessionStart", "PreInvocation"):
+        notice = _injection_notice(
+            hub,
+            room,
+            "antigravity",
+            session_key,
+            event,
+            include_auto_wait_hint=True,
+        )
+        if not notice:
+            return {}
+        return {
+            "injectSteps": [
+                {
+                    "systemMessage": {
+                        "systemMessage": notice,
+                    }
+                }
+            ]
+        }
+
+    if event == "Stop":
+        reason = str(payload.get("terminationReason") or "NO_TOOL_CALL")
+        if reason != "NO_TOOL_CALL":
+            return {}
+
+        max_continues = get_env_int(
+            "AGENT_BRIDGE_STOP_MAX_CONTINUES",
+            DEFAULT_STOP_HOOK_MAX_CONTINUES,
+        )
+        if max_continues <= 0:
+            return {}
+
+        # Guard against continuation loops within the same user turn
+        last_input = str(payload.get("lastUserInput") or "")
+        turn_token = hashlib.sha1(last_input.encode("utf-8")).hexdigest()[:12]
+        if payload.get("continuationActive"):
+            # Already continued by a Stop hook in this turn: still enforce strict cap
+            pass
+
+        pending = hub.get_hook_pending(
+            room,
+            client="antigravity",
+            session_key=session_key,
+            event="Stop",
+            require_expect_reply=True,
+            mark_delivered=False,
+        )
+        if not pending:
+            return {}
+
+        count = hub.increment_stop_count(session_key, turn_token)
+        if count > max_continues:
+            return {}
+
+        # Now mark delivered
+        delivered = hub.get_hook_pending(
+            room,
+            client="antigravity",
+            session_key=session_key,
+            event="Stop",
+            require_expect_reply=True,
+            mark_delivered=True,
+        )
+        if not delivered:
+            return {}
+
+        notice = _format_messages_notice(room, delivered, for_stop=True)
+        return {
+            "decision": "continue",
+            "reason": notice,
+        }
+
+    return {}
+
+
+def _handle_claude_hook(
+    hub: BridgeHub,
+    room: str,
+    session_key: str,
+    event: str,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    if event in ("SessionStart", "UserPromptSubmit"):
+        notice = _injection_notice(hub, room, "claude-code", session_key, event)
+        if not notice:
+            return {}
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": event,
+                "additionalContext": notice,
+            }
+        }
+
+    if event == "Stop":
+        if payload.get("stop_hook_active"):
+            return {}
+
+        max_continues = get_env_int(
+            "AGENT_BRIDGE_STOP_MAX_CONTINUES",
+            DEFAULT_STOP_HOOK_MAX_CONTINUES,
+        )
+        if max_continues <= 0:
+            return {}
+
+        pending = hub.get_hook_pending(
+            room,
+            client="claude-code",
+            session_key=session_key,
+            event="Stop",
+            require_expect_reply=True,
+            mark_delivered=False,
+        )
+        if not pending:
+            return {}
+
+        # Use the newest pending message ID as part of the turn token to avoid unbounded blocks
+        turn_token = f"stop-{pending[-1]['thread_id']}"
+        count = hub.increment_stop_count(session_key, turn_token)
+        if count > max_continues:
+            return {}
+
+        delivered = hub.get_hook_pending(
+            room,
+            client="claude-code",
+            session_key=session_key,
+            event="Stop",
+            require_expect_reply=True,
+            mark_delivered=True,
+        )
+        if not delivered:
+            return {}
+
+        notice = _format_messages_notice(room, delivered, for_stop=True)
+        return {
+            "decision": "block",
+            "reason": notice,
+        }
+
+    return {}
+
+
+def run_hook_stdio(client: str, event: str) -> int:
+    """Read hook JSON from stdin, evaluate, and write JSON response to stdout."""
+    raw = ""
+    try:
+        if not sys.stdin.isatty():
+            raw = sys.stdin.read()
+    except Exception:
+        raw = ""
+
+    payload: dict[str, Any] = {}
+    if raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                payload = parsed
+        except json.JSONDecodeError:
+            payload = {}
+
+    try:
+        result = handle_hook(client, event, payload)
+    except Exception:
+        # Hooks must never break the host agent's turn on unexpected errors.
+        result = {}
+
+    # ASCII-escaped JSON decodes identically whatever code page the host reads stdout with
+    # (Windows consoles default to cp932 etc.), so non-ASCII message bodies never get garbled.
+    sys.stdout.write(json.dumps(result, ensure_ascii=True))
+    sys.stdout.flush()
+    return 0

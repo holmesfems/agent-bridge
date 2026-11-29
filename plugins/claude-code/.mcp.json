@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "agent-bridge": {
+      "command": "agent-bridge",
+      "args": [
+        "serve",
+        "--client",
+        "claude-code"
+      ],
+      "env": {
+        "AGENT_BRIDGE_CLIENT": "claude-code"
+      }
+    }
+  }
+}

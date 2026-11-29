@@ -1,0 +1,9 @@
+{
+  "name": "agent-bridge",
+  "displayName": "Agent Bridge",
+  "version": "0.1.0",
+  "description": "Peer-to-peer local bridge enabling Claude Code to collaborate with live Antigravity, Codex, and other agents via a shared SQLite hub and auto-trigger hooks.",
+  "author": {
+    "name": "holmesfems"
+  }
+}

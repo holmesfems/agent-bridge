@@ -1,0 +1,25 @@
+{
+  "agent-bridge-auto-trigger": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "agent-bridge hook antigravity SessionStart",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "agent-bridge hook antigravity PreInvocation",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "agent-bridge hook antigravity Stop",
+        "timeout": 10
+      }
+    ]
+  }
+}

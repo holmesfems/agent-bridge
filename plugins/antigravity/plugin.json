@@ -1,0 +1,11 @@
+{
+  "name": "agent-bridge",
+  "displayName": "Agent Bridge",
+  "version": "0.1.0",
+  "description": "Peer-to-peer local bridge for collaborating with Claude Code, Codex, and other live coding agents via a shared SQLite hub and auto-trigger hooks.",
+  "suggestedPrompts": [
+    "Check which peer agents are online in this workspace room",
+    "Ask Claude Code for a second opinion on our current design",
+    "Listen on agent-bridge for incoming peer requests and reply"
+  ]
+}

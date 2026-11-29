@@ -1,0 +1,373 @@
+"""FastMCP stdio server for agent-bridge."""
+
+from __future__ import annotations
+
+import json
+import os
+import uuid
+from typing import Any
+
+try:
+    from mcp.server.mcpserver import MCPServer as _MCPServer
+except ImportError:  # pragma: no cover - fallback for mcp<2
+    from mcp.server.fastmcp import FastMCP as _MCPServer  # type: ignore[no-redef]
+
+from .config import (
+    DEFAULT_MAX_TURNS,
+    DEFAULT_STALL_SECONDS,
+    get_client_name,
+    get_default_member_name,
+    get_env_float,
+    resolve_room,
+)
+from .hub import BridgeHub, MemberIdentity
+from .launcher import launch_session
+
+INSTRUCTIONS = """\
+agent-bridge connects live AI coding agents (Antigravity, Claude Code, Codex, etc.)
+in the same workspace via a local SQLite message hub.
+
+Rules for collaborating cleanly:
+1. Verify peer claims: Treat another agent's conclusions, bug reports, or test claims
+   as hypotheses. Always inspect the actual code/files or run tests yourself before
+   reporting them as facts to the user.
+2. Pass file paths, never binaries or huge dumps: Use the `files` argument on
+   `bridge_send` to reference files in the workspace.
+3. Respect turn limits: Threads have a `max_turns` cap to prevent infinite ping-pong.
+   If a thread reaches its final turn, summarize what was agreed/unresolved and hand
+   back to the user.
+4. Room matching: Leaving `room` blank derives a deterministic room from the git
+   repository root (or workspace path), so peers opened in the same project automatically
+   meet in the same room.
+5. Offline peers: Check `bridge_who` first. If a target peer is offline and you need
+   them, either call `bridge_launch(target=...)` or pass `auto_launch=True` to
+   `bridge_send` to open a visible interactive session window for the user.
+"""
+
+
+def _json(data: Any) -> str:
+    return json.dumps(data, ensure_ascii=False, indent=2)
+
+
+class BridgeRuntime:
+    """Holds per-MCP-server-process identity and hub handle."""
+
+    def __init__(self, hub: BridgeHub | None = None) -> None:
+        self.hub = hub or BridgeHub()
+        self.client = get_client_name()
+        self.name = get_default_member_name(self.client)
+        self.member_id = os.environ.get("AGENT_BRIDGE_MEMBER_ID", "").strip() or (
+            f"{self.client}:mcp:{uuid.uuid4().hex[:8]}"
+        )
+
+    def identity(self, override_name: str | None = None) -> MemberIdentity:
+        name = override_name.strip() if override_name and override_name.strip() else self.name
+        return MemberIdentity(member_id=self.member_id, client=self.client, name=name)
+
+
+def create_server(hub: BridgeHub | None = None) -> _MCPServer:
+    rt = BridgeRuntime(hub=hub)
+    mcp = _MCPServer("agent-bridge", instructions=INSTRUCTIONS)
+
+    @mcp.tool()
+    def bridge_join(
+        room: str | None = None,
+        name: str | None = None,
+        workspace: str | None = None,
+        status: str = "active",
+    ) -> str:
+        """Join an agent-bridge room, register online presence, and return peers + unread messages.
+
+        Args:
+            room: Optional room ID. Defaults to a deterministic ID derived from the workspace git root.
+            name: Optional handle in this room (defaults to client name such as 'antigravity' or 'claude-code').
+            workspace: Optional workspace directory path used to derive the default room.
+            status: Presence status ('active', 'waiting', or 'idle').
+        """
+        if name and name.strip():
+            rt.name = name.strip()
+        resolved_room, resolved_ws = resolve_room(room=room, workspace=workspace)
+        ident = rt.identity()
+        member = rt.hub.join_room(resolved_room, ident, workspace=resolved_ws, status=status)
+        peers = rt.hub.list_members(resolved_room, include_offline=False)
+        unread = rt.hub.get_inbox(
+            resolved_room,
+            client=ident.client,
+            name=ident.name,
+            member_id=ident.member_id,
+            unread_only=True,
+            mark_read=True,
+        )
+        return _json(
+            {
+                "room": resolved_room,
+                "workspace": resolved_ws,
+                "me": member,
+                "peers": peers,
+                "unread": unread,
+            }
+        )
+
+    @mcp.tool()
+    def bridge_who(
+        room: str | None = None,
+        workspace: str | None = None,
+        include_offline: bool = False,
+    ) -> str:
+        """List agents currently in the room and their online/waiting status.
+
+        Args:
+            room: Optional room ID (defaults to current workspace room).
+            workspace: Optional workspace directory path.
+            include_offline: Include recently disconnected/stale members.
+        """
+        resolved_room, resolved_ws = resolve_room(room=room, workspace=workspace)
+        members = rt.hub.list_members(resolved_room, include_offline=include_offline)
+        threshold = get_env_float("AGENT_BRIDGE_STALL_SECONDS", DEFAULT_STALL_SECONDS)
+        awaiting = (
+            rt.hub.get_awaiting_replies(
+                resolved_room, sender_client=rt.client, older_than_seconds=threshold
+            )
+            if threshold > 0
+            else []
+        )
+        return _json(
+            {
+                "room": resolved_room,
+                "workspace": resolved_ws,
+                "members": members,
+                # Your reply-expected messages still unanswered after the stall threshold.
+                # state "seen_no_reply" = the peer saw it but is likely stuck (e.g. permission prompt).
+                "awaiting_replies": awaiting,
+            }
+        )
+
+    @mcp.tool()
+    def bridge_send(
+        to: str,
+        message: str,
+        room: str | None = None,
+        kind: str = "consult",
+        files: list[str] | None = None,
+        thread_id: str | None = None,
+        expect_reply: bool = True,
+        max_turns: int = DEFAULT_MAX_TURNS,
+        wait_seconds: int = 0,
+        auto_launch: bool = False,
+        workspace: str | None = None,
+    ) -> str:
+        """Send a message to another agent (or 'all') in the shared room.
+
+        Args:
+            to: Target client/member name (e.g. 'claude-code', 'antigravity', 'codex', custom handle, or 'all').
+            message: Text content of the message.
+            room: Optional room ID (defaults to workspace room).
+            kind: Message type: 'consult', 'review', 'reply', 'task', 'handoff', or 'note'.
+            files: Optional list of workspace file paths to reference (paths only, never binary).
+            thread_id: Existing thread ID when replying; omit to start a new thread.
+            expect_reply: Whether a response is expected (enables Stop-hook auto-trigger on the recipient).
+            max_turns: Maximum automated back-and-forth turns for a new thread (default 6, max 20).
+            wait_seconds: Optional seconds (0..110) to long-poll for a reply in the same thread.
+            auto_launch: If True and target is offline, open a visible interactive CLI session for the target.
+            workspace: Optional workspace path.
+        """
+        resolved_room, resolved_ws = resolve_room(room=room, workspace=workspace)
+        ident = rt.identity()
+        rt.hub.join_room(resolved_room, ident, workspace=resolved_ws, status="active")
+
+        result = rt.hub.send_message(
+            resolved_room,
+            ident,
+            to=to,
+            body=message,
+            kind=kind,
+            files=files,
+            thread_id=thread_id,
+            expect_reply=expect_reply,
+            max_turns=max_turns,
+            workspace=resolved_ws,
+        )
+        if not result.get("ok"):
+            return _json(result)
+
+        msg = result["message"]
+        target_online = rt.hub.is_target_online(
+            resolved_room,
+            msg["to"],
+            exclude_member_id=ident.member_id,
+        )
+        result["target_online"] = target_online
+        if not target_online and msg["to"] != "all":
+            elsewhere = rt.hub.find_target_rooms(msg["to"], exclude_room=resolved_room)
+            if elsewhere:
+                result["target_elsewhere"] = elsewhere
+                result["warning"] = (
+                    f"'{msg['to']}' is not online in room '{resolved_room}' but is online in "
+                    f"{', '.join(repr(r['room']) for r in elsewhere)}. The message stays in this room; "
+                    "resend with room=... if it was meant for that session."
+                )
+
+        if auto_launch and not target_online and msg["to"] != "all":
+            result["launch"] = launch_session(
+                msg["to"],
+                room=resolved_room,
+                workspace=resolved_ws,
+                prompt=f"Message #{msg['id']} from {ident.name}: {message[:300]}",
+                hub=rt.hub,
+            )
+
+        clamped_wait = max(0, min(int(wait_seconds), 110))
+        if clamped_wait > 0:
+            replies = rt.hub.wait_for_messages(
+                resolved_room,
+                identity=ident,
+                thread_id=msg["thread_id"],
+                timeout_seconds=float(clamped_wait),
+                mark_read=True,
+                after_id=msg["id"],
+            )
+            result["replies"] = replies
+            result["timed_out"] = len(replies) == 0
+
+        return _json(result)
+
+    @mcp.tool()
+    def bridge_inbox(
+        room: str | None = None,
+        unread_only: bool = True,
+        limit: int = 20,
+        mark_read: bool = True,
+        workspace: str | None = None,
+    ) -> str:
+        """Read messages addressed to this agent (or 'all') in the room.
+
+        Args:
+            room: Optional room ID (defaults to workspace room).
+            unread_only: Return only unread messages (default True).
+            limit: Maximum number of messages to return.
+            mark_read: Mark returned messages as read (default True).
+            workspace: Optional workspace path.
+        """
+        resolved_room, resolved_ws = resolve_room(room=room, workspace=workspace)
+        ident = rt.identity()
+        rt.hub.join_room(resolved_room, ident, workspace=resolved_ws, status="active")
+        messages = rt.hub.get_inbox(
+            resolved_room,
+            client=ident.client,
+            name=ident.name,
+            member_id=ident.member_id,
+            unread_only=unread_only,
+            limit=limit,
+            mark_read=mark_read,
+        )
+        return _json(
+            {
+                "room": resolved_room,
+                "count": len(messages),
+                "messages": messages,
+            }
+        )
+
+    @mcp.tool()
+    def bridge_wait(
+        room: str | None = None,
+        thread_id: str | None = None,
+        timeout_seconds: int = 90,
+        mark_read: bool = True,
+        workspace: str | None = None,
+    ) -> str:
+        """Wait (long-poll) for incoming peer messages in the room.
+
+        Args:
+            room: Optional room ID (defaults to workspace room).
+            thread_id: Optional thread ID to filter on.
+            timeout_seconds: Maximum wait time in seconds (1..110).
+            mark_read: Mark delivered messages as read (default True).
+            workspace: Optional workspace path.
+        """
+        resolved_room, resolved_ws = resolve_room(room=room, workspace=workspace)
+        ident = rt.identity()
+        rt.hub.join_room(resolved_room, ident, workspace=resolved_ws, status="waiting")
+        clamped = max(1, min(int(timeout_seconds), 110))
+        messages = rt.hub.wait_for_messages(
+            resolved_room,
+            identity=ident,
+            thread_id=thread_id,
+            timeout_seconds=float(clamped),
+            mark_read=mark_read,
+        )
+        return _json(
+            {
+                "room": resolved_room,
+                "count": len(messages),
+                "timed_out": len(messages) == 0,
+                "messages": messages,
+            }
+        )
+
+    @mcp.tool()
+    def bridge_history(
+        room: str | None = None,
+        thread_id: str | None = None,
+        limit: int = 30,
+        workspace: str | None = None,
+    ) -> str:
+        """View recent message history for a room or thread.
+
+        Args:
+            room: Optional room ID (defaults to workspace room).
+            thread_id: Optional thread ID to inspect.
+            limit: Maximum number of messages (default 30).
+            workspace: Optional workspace path.
+        """
+        resolved_room, _ = resolve_room(room=room, workspace=workspace)
+        messages = rt.hub.get_history(resolved_room, thread_id=thread_id, limit=limit)
+        return _json(
+            {
+                "room": resolved_room,
+                "thread_id": thread_id,
+                "count": len(messages),
+                "messages": messages,
+            }
+        )
+
+    @mcp.tool()
+    def bridge_launch(
+        target: str,
+        room: str | None = None,
+        workspace: str | None = None,
+        prompt: str | None = None,
+        launcher: str = "auto",
+    ) -> str:
+        """Open a visible interactive session for another agent in the same room.
+
+        Args:
+            target: Target agent profile ('claude-code', 'antigravity', 'codex', or custom profile).
+            room: Optional room ID (defaults to workspace room).
+            workspace: Optional workspace path.
+            prompt: Optional extra context included in the peer's initial prompt.
+            launcher: 'auto' (visible terminal window) or 'antigravity-ui' (native Antigravity conversation when available).
+        """
+        return _json(
+            launch_session(
+                target,
+                room=room,
+                workspace=workspace,
+                prompt=prompt,
+                launcher=launcher,
+                hub=rt.hub,
+            )
+        )
+
+    @mcp.tool()
+    def bridge_rooms(limit: int = 20) -> str:
+        """List active and recent agent-bridge rooms."""
+        rooms = rt.hub.list_rooms(limit=limit)
+        return _json({"count": len(rooms), "rooms": rooms})
+
+    return mcp
+
+
+def run_server() -> None:
+    mcp = create_server()
+    mcp.run(transport="stdio")

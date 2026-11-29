@@ -1,0 +1,975 @@
+"""SQLite WAL-backed shared hub for N-agent peer-to-peer collaboration."""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import sqlite3
+import sys
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .config import (
+    DEFAULT_LAUNCH_COOLDOWN_SECONDS,
+    DEFAULT_MAX_TURNS,
+    DEFAULT_STALL_LOOKBACK_SECONDS,
+    DEFAULT_STALL_SECONDS,
+    MAX_ALLOWED_TURNS,
+    ONLINE_TTL_SECONDS,
+    get_db_path,
+    normalize_client,
+)
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS rooms (
+    room TEXT PRIMARY KEY,
+    workspace TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS members (
+    member_id TEXT PRIMARY KEY,
+    room TEXT NOT NULL,
+    client TEXT NOT NULL,
+    name TEXT NOT NULL,
+    workspace TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active',
+    pid INTEGER,
+    last_seen REAL NOT NULL,
+    created_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_members_room ON members(room, last_seen);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    room TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    from_member_id TEXT NOT NULL,
+    from_client TEXT NOT NULL,
+    from_name TEXT NOT NULL,
+    to_target TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    body TEXT NOT NULL,
+    files_json TEXT NOT NULL DEFAULT '[]',
+    expect_reply INTEGER NOT NULL DEFAULT 1,
+    turn INTEGER NOT NULL DEFAULT 1,
+    max_turns INTEGER NOT NULL DEFAULT 6,
+    created_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_room_id ON messages(room, id);
+CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(room, thread_id, id);
+
+CREATE TABLE IF NOT EXISTS message_reads (
+    message_id INTEGER NOT NULL,
+    reader_key TEXT NOT NULL,
+    read_at REAL NOT NULL,
+    PRIMARY KEY (message_id, reader_key)
+);
+
+CREATE TABLE IF NOT EXISTS hook_deliveries (
+    message_id INTEGER NOT NULL,
+    session_key TEXT NOT NULL,
+    event TEXT NOT NULL,
+    delivered_at REAL NOT NULL,
+    PRIMARY KEY (message_id, session_key)
+);
+
+CREATE TABLE IF NOT EXISTS hook_stop_counts (
+    session_key TEXT NOT NULL,
+    turn_token TEXT NOT NULL,
+    count INTEGER NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (session_key, turn_token)
+);
+
+CREATE TABLE IF NOT EXISTS hook_hints (
+    message_id INTEGER NOT NULL,
+    session_key TEXT NOT NULL,
+    hinted_at REAL NOT NULL,
+    PRIMARY KEY (message_id, session_key)
+);
+
+CREATE TABLE IF NOT EXISTS launch_log (
+    room TEXT NOT NULL,
+    target_client TEXT NOT NULL,
+    launched_at REAL NOT NULL,
+    launcher TEXT NOT NULL,
+    command_preview TEXT NOT NULL,
+    PRIMARY KEY (room, target_client)
+);
+"""
+
+
+def _normalize_target(to: str | None) -> str:
+    if not to or not to.strip():
+        return "all"
+    raw = to.strip()
+    if raw.lower() in ("all", "*", "everyone", "room"):
+        return "all"
+    # Preserve custom member names if they aren't a known client alias
+    lowered = raw.lower()
+    normalized = normalize_client(lowered)
+    if normalized != lowered:
+        return normalized
+    return raw
+
+
+def _row_to_message(row: sqlite3.Row) -> dict[str, Any]:
+    try:
+        files = json.loads(row["files_json"]) if row["files_json"] else []
+    except json.JSONDecodeError:
+        files = []
+    return {
+        "id": row["id"],
+        "room": row["room"],
+        "thread_id": row["thread_id"],
+        "from_member_id": row["from_member_id"],
+        "from_client": row["from_client"],
+        "from_name": row["from_name"],
+        "to": row["to_target"],
+        "kind": row["kind"],
+        "body": row["body"],
+        "files": files,
+        "expect_reply": bool(row["expect_reply"]),
+        "turn": row["turn"],
+        "max_turns": row["max_turns"],
+        "created_at": row["created_at"],
+    }
+
+
+def _is_hook_member(member_id: str) -> bool:
+    return ":hook:" in member_id
+
+
+def is_pid_alive(pid: int | None) -> bool:
+    """Return True if a local OS process with ``pid`` currently exists."""
+    if pid is None or pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if sys.platform == "win32":
+        try:
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong()
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return int(exit_code.value) == STILL_ACTIVE
+                return False
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+@dataclass(frozen=True)
+class MemberIdentity:
+    member_id: str
+    client: str
+    name: str
+
+
+class BridgeHub:
+    """Thread- and multi-process-safe SQLite WAL message hub."""
+
+    def __init__(self, db_path: Path | str | None = None) -> None:
+        self.db_path = Path(db_path) if db_path is not None else get_db_path()
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        return conn
+
+    def _init_schema(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(SCHEMA_SQL)
+
+    def _ensure_room(self, conn: sqlite3.Connection, room: str, workspace: str, now: float) -> None:
+        conn.execute(
+            """
+            INSERT INTO rooms (room, workspace, created_at, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(room) DO UPDATE SET
+                workspace = CASE WHEN excluded.workspace != '' THEN excluded.workspace ELSE rooms.workspace END,
+                updated_at = excluded.updated_at
+            """,
+            (room, workspace, now, now),
+        )
+
+    def join_room(
+        self,
+        room: str,
+        identity: MemberIdentity,
+        workspace: str = "",
+        status: str = "active",
+        pid: int | None = None,
+    ) -> dict[str, Any]:
+        now = time.time()
+        pid_val = pid if pid is not None else os.getpid()
+        with self._connect() as conn:
+            self._ensure_room(conn, room, workspace, now)
+            conn.execute(
+                """
+                INSERT INTO members (member_id, room, client, name, workspace, status, pid, last_seen, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(member_id) DO UPDATE SET
+                    room = excluded.room,
+                    client = excluded.client,
+                    name = excluded.name,
+                    workspace = CASE WHEN excluded.workspace != '' THEN excluded.workspace ELSE members.workspace END,
+                    status = excluded.status,
+                    pid = excluded.pid,
+                    last_seen = excluded.last_seen
+                """,
+                (
+                    identity.member_id,
+                    room,
+                    normalize_client(identity.client),
+                    identity.name,
+                    workspace,
+                    status,
+                    pid_val,
+                    now,
+                    now,
+                ),
+            )
+        return {
+            "member_id": identity.member_id,
+            "room": room,
+            "client": normalize_client(identity.client),
+            "name": identity.name,
+            "workspace": workspace,
+            "status": status,
+            "last_seen": now,
+        }
+
+    def set_status(self, member_id: str, status: str) -> None:
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE members SET status = ?, last_seen = ? WHERE member_id = ?",
+                (status, now, member_id),
+            )
+
+    def list_members(
+        self,
+        room: str,
+        *,
+        include_offline: bool = False,
+        online_ttl: float = ONLINE_TTL_SECONDS,
+    ) -> list[dict[str, Any]]:
+        """List room members.
+
+        A host agent shows up twice in the hub: once as its MCP server process
+        (``<client>:mcp:<id>``) and once per hook session (``<client>:hook:<session>``).
+        Hook entries are folded into the most recently seen MCP/CLI entry with the same
+        client and name, so each agent is listed once and hook activity keeps it online.
+        """
+        now = time.time()
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM members WHERE room = ? ORDER BY last_seen DESC",
+                (room,),
+            ).fetchall()
+
+        entries: list[dict[str, Any]] = []
+        primary_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+        for row in rows:
+            if _is_hook_member(row["member_id"]):
+                continue
+            entry = {"row": row, "last_seen": float(row["last_seen"]), "hook_sessions": []}
+            entries.append(entry)
+            primary_by_key.setdefault((row["client"], row["name"]), entry)
+        for row in rows:
+            if not _is_hook_member(row["member_id"]):
+                continue
+            primary = primary_by_key.get((row["client"], row["name"]))
+            if primary is None:
+                entries.append({"row": row, "last_seen": float(row["last_seen"]), "hook_sessions": []})
+                continue
+            primary["hook_sessions"].append(row["member_id"])
+            primary["last_seen"] = max(primary["last_seen"], float(row["last_seen"]))
+
+        entries.sort(key=lambda e: e["last_seen"], reverse=True)
+        result: list[dict[str, Any]] = []
+        for entry in entries:
+            row = entry["row"]
+            age = max(0.0, now - entry["last_seen"])
+            online = (row["status"] != "offline") and (age <= online_ttl)
+            if not include_offline and not online:
+                continue
+            item: dict[str, Any] = {
+                "member_id": row["member_id"],
+                "room": row["room"],
+                "client": row["client"],
+                "name": row["name"],
+                "workspace": row["workspace"],
+                "status": row["status"] if online else "offline",
+                "online": online,
+                "last_seen_ago_seconds": round(age, 1),
+            }
+            if entry["hook_sessions"]:
+                item["hook_sessions"] = entry["hook_sessions"]
+            result.append(item)
+        return result
+
+    def find_target_rooms(
+        self,
+        target: str,
+        *,
+        exclude_room: str | None = None,
+        online_ttl: float = ONLINE_TTL_SECONDS,
+    ) -> list[dict[str, Any]]:
+        """Return other rooms where ``target`` (client, name or member_id) is currently online."""
+        norm = _normalize_target(target)
+        if norm == "all":
+            return []
+        cutoff = time.time() - online_ttl
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT room, workspace, MAX(last_seen) AS last_seen FROM members
+                WHERE status != 'offline' AND last_seen >= ?
+                  AND (client = ? OR name = ? OR member_id = ?)
+                GROUP BY room ORDER BY last_seen DESC
+                """,
+                (cutoff, norm, norm, norm),
+            ).fetchall()
+        now = time.time()
+        return [
+            {
+                "room": r["room"],
+                "workspace": r["workspace"],
+                "last_seen_ago_seconds": round(max(0.0, now - float(r["last_seen"])), 1),
+            }
+            for r in rows
+            if r["room"] != exclude_room
+        ]
+
+    def get_unread_elsewhere(
+        self,
+        *,
+        client: str,
+        session_key: str,
+        exclude_room: str,
+        max_age_seconds: float = 7 * 24 * 3600,
+        mark_hinted: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Summarize unread messages addressed directly to ``client`` in other rooms.
+
+        Only counts and room IDs are returned (never bodies), so content does not leak
+        between projects. Each message is hinted at most once per hook session.
+        """
+        norm_client = normalize_client(client)
+        read_keys = self._reader_keys(client=norm_client, session_key=session_key)
+        placeholders = ",".join("?" for _ in read_keys)
+        cutoff = time.time() - max_age_seconds
+        now = time.time()
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT m.id, m.room, r.workspace FROM messages m
+                LEFT JOIN rooms r ON r.room = m.room
+                WHERE m.room != ? AND m.to_target = ? AND m.from_client != ? AND m.created_at >= ?
+                  AND NOT EXISTS (SELECT 1 FROM message_reads x WHERE x.message_id = m.id AND x.reader_key IN ({placeholders}))
+                  AND NOT EXISTS (SELECT 1 FROM hook_hints h WHERE h.message_id = m.id AND h.session_key = ?)
+                ORDER BY m.id ASC
+                """,
+                (exclude_room, norm_client, norm_client, cutoff, *read_keys, session_key),
+            ).fetchall()
+            if mark_hinted:
+                for row in rows:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO hook_hints (message_id, session_key, hinted_at) VALUES (?, ?, ?)",
+                        (row["id"], session_key, now),
+                    )
+        grouped: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            g = grouped.setdefault(
+                row["room"],
+                {"room": row["room"], "workspace": row["workspace"] or "", "count": 0, "message_ids": []},
+            )
+            g["count"] += 1
+            g["message_ids"].append(row["id"])
+        return list(grouped.values())
+
+    def is_target_online(
+        self,
+        room: str,
+        target: str,
+        *,
+        exclude_member_id: str | None = None,
+        online_ttl: float = ONLINE_TTL_SECONDS,
+    ) -> bool:
+        norm = _normalize_target(target)
+        members = self.list_members(room, include_offline=False, online_ttl=online_ttl)
+        for m in members:
+            if exclude_member_id and m["member_id"] == exclude_member_id:
+                continue
+            if norm == "all":
+                return True
+            if norm in (m["client"], m["name"], m["member_id"]):
+                return True
+        return False
+
+    def list_online_peers(
+        self,
+        room: str,
+        *,
+        exclude_client: str,
+        online_ttl: float = ONLINE_TTL_SECONDS,
+    ) -> list[dict[str, Any]]:
+        """Return online members in ``room`` belonging to other clients."""
+        norm_self = normalize_client(exclude_client)
+        members = self.list_members(room, include_offline=False, online_ttl=online_ttl)
+        return [m for m in members if m["client"] != norm_self]
+
+    def get_active_waiter(
+        self,
+        room: str,
+        client: str,
+        *,
+        stale_seconds: float = 30.0,
+    ) -> dict[str, Any] | None:
+        """Return active CLI wait listener metadata for ``(room, client)`` if one is alive."""
+        norm_client = normalize_client(client)
+        member_id = f"{norm_client}:wait"
+        cutoff = time.time() - max(1.0, float(stale_seconds))
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT member_id, room, client, name, pid, status, last_seen
+                FROM members
+                WHERE member_id = ? AND room = ? AND status = 'waiting' AND last_seen >= ?
+                """,
+                (member_id, room, cutoff),
+            ).fetchone()
+        if not row:
+            return None
+        pid = row["pid"]
+        if pid is not None and not is_pid_alive(int(pid)):
+            return None
+        return {
+            "member_id": row["member_id"],
+            "room": row["room"],
+            "client": row["client"],
+            "name": row["name"],
+            "pid": pid,
+            "last_seen": float(row["last_seen"]),
+        }
+
+    def claim_wait_hint_once(self, room: str, *, session_key: str) -> bool:
+        """Record a one-time auto-wait hint marker per ``(session_key, room)``."""
+        marker_key = f"{session_key}:auto-wait:{room}"
+        now = time.time()
+        with self._connect() as conn:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO hook_hints (message_id, session_key, hinted_at) VALUES (0, ?, ?)",
+                (marker_key, now),
+            )
+            return cur.rowcount > 0
+
+    def get_awaiting_replies(
+        self,
+        room: str,
+        *,
+        sender_client: str,
+        older_than_seconds: float = DEFAULT_STALL_SECONDS,
+        lookback_seconds: float = DEFAULT_STALL_LOOKBACK_SECONDS,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        """Return ``sender_client``'s reply-expected messages that nobody has answered yet.
+
+        A message counts as answered once any other client posts in the same thread after it.
+        Each entry says whether the recipient has already seen the message (read via MCP/CLI,
+        or injected by one of its hooks). "Seen but no reply" for a while usually means the
+        peer is stuck, e.g. on a permission prompt the user has not noticed.
+        """
+        norm_sender = normalize_client(sender_client)
+        now = time.time()
+        newest = now - max(0.0, float(older_than_seconds))
+        oldest = now - max(float(older_than_seconds), float(lookback_seconds))
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT m.* FROM messages m
+                WHERE m.room = ? AND m.from_client = ? AND m.expect_reply = 1
+                  AND m.created_at <= ? AND m.created_at >= ?
+                  AND NOT EXISTS (
+                    SELECT 1 FROM messages r
+                    WHERE r.room = m.room AND r.thread_id = m.thread_id
+                      AND r.id > m.id AND r.from_client != m.from_client
+                  )
+                ORDER BY m.id ASC LIMIT ?
+                """,
+                (room, norm_sender, newest, oldest, max(1, min(int(limit), 50))),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for row in rows:
+                seen = conn.execute(
+                    """
+                    SELECT MIN(t) AS seen_at FROM (
+                      SELECT read_at AS t FROM message_reads
+                      WHERE message_id = ? AND reader_key != ? AND reader_key NOT LIKE ?
+                        AND reader_key NOT LIKE ?
+                      UNION ALL
+                      SELECT delivered_at AS t FROM hook_deliveries
+                      WHERE message_id = ? AND session_key NOT LIKE ?
+                    )
+                    """,
+                    (
+                        row["id"],
+                        f"client:{norm_sender}",
+                        f"member:{norm_sender}:%",
+                        f"session:{norm_sender}:%",
+                        row["id"],
+                        f"{norm_sender}:%",
+                    ),
+                ).fetchone()
+                seen_at = seen["seen_at"] if seen else None
+                out.append(
+                    {
+                        "id": row["id"],
+                        "thread_id": row["thread_id"],
+                        "to": row["to_target"],
+                        "kind": row["kind"],
+                        "body_preview": str(row["body"])[:80],
+                        "waiting_seconds": round(now - float(row["created_at"]), 1),
+                        "seen": seen_at is not None,
+                        "seen_seconds_ago": None if seen_at is None else round(now - float(seen_at), 1),
+                        "state": "seen_no_reply" if seen_at is not None else "unseen",
+                    }
+                )
+        for item in out:
+            if item["to"] in ("all", "*"):
+                item["target_online"] = bool(self.list_online_peers(room, exclude_client=norm_sender))
+            else:
+                item["target_online"] = self.is_target_online(room, item["to"])
+        return out
+
+    def claim_stall_notice_once(self, message_id: int, *, session_key: str, state: str = "") -> bool:
+        """Record that a stall notice for ``message_id`` in ``state`` was shown to ``session_key``.
+
+        Keyed by state so an "unseen" notice does not swallow the later, more urgent
+        "seen_no_reply" one (peer picked it up, then got stuck).
+        """
+        with self._connect() as conn:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO hook_hints (message_id, session_key, hinted_at) VALUES (?, ?, ?)",
+                (int(message_id), f"{session_key}:stall:{state}", time.time()),
+            )
+            return cur.rowcount > 0
+
+    def send_message(
+        self,
+        room: str,
+        sender: MemberIdentity,
+        to: str,
+        body: str,
+        *,
+        kind: str = "consult",
+        files: list[str] | None = None,
+        thread_id: str | None = None,
+        expect_reply: bool = True,
+        max_turns: int = DEFAULT_MAX_TURNS,
+        workspace: str = "",
+    ) -> dict[str, Any]:
+        now = time.time()
+        norm_to = _normalize_target(to)
+        norm_client = normalize_client(sender.client)
+        clamped_max = max(1, min(int(max_turns), MAX_ALLOWED_TURNS))
+        file_list = [str(f).strip() for f in (files or []) if str(f).strip()]
+        tid = thread_id.strip() if thread_id and thread_id.strip() else f"t-{uuid.uuid4().hex[:8]}"
+
+        with self._connect() as conn:
+            self._ensure_room(conn, room, workspace, now)
+            row = conn.execute(
+                "SELECT MAX(turn) AS max_turn, MIN(max_turns) AS thread_cap FROM messages WHERE room = ? AND thread_id = ?",
+                (room, tid),
+            ).fetchone()
+            prev_turn = row["max_turn"] if row and row["max_turn"] is not None else 0
+            thread_cap = row["thread_cap"] if row and row["thread_cap"] is not None else clamped_max
+            next_turn = int(prev_turn) + 1
+            effective_cap = int(thread_cap)
+
+            if next_turn > effective_cap:
+                return {
+                    "ok": False,
+                    "turn_limit_reached": True,
+                    "thread_id": tid,
+                    "turn": prev_turn,
+                    "max_turns": effective_cap,
+                    "error": (
+                        f"Thread {tid} reached max_turns ({effective_cap}). "
+                        "Stop automated back-and-forth and summarize for the user."
+                    ),
+                }
+
+            effective_expect_reply = bool(expect_reply)
+            turn_limit_warning = False
+            if next_turn == effective_cap and effective_expect_reply:
+                effective_expect_reply = False
+                turn_limit_warning = True
+
+            cur = conn.execute(
+                """
+                INSERT INTO messages (
+                    room, thread_id, from_member_id, from_client, from_name,
+                    to_target, kind, body, files_json, expect_reply,
+                    turn, max_turns, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    room,
+                    tid,
+                    sender.member_id,
+                    norm_client,
+                    sender.name,
+                    norm_to,
+                    kind.strip() or "consult",
+                    body,
+                    json.dumps(file_list, ensure_ascii=False),
+                    1 if effective_expect_reply else 0,
+                    next_turn,
+                    effective_cap,
+                    now,
+                ),
+            )
+            msg_id = int(cur.lastrowid)
+            msg_row = conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
+
+        msg = _row_to_message(msg_row)
+        out: dict[str, Any] = {"ok": True, "message": msg}
+        if turn_limit_warning:
+            out["turn_limit_warning"] = (
+                f"Reached final turn ({next_turn}/{effective_cap}); "
+                "expect_reply was forced to false to prevent ping-pong loops."
+            )
+        return out
+
+    def _matches_recipient(
+        self,
+        row: sqlite3.Row,
+        *,
+        client: str,
+        name: str | None = None,
+        member_id: str | None = None,
+    ) -> bool:
+        norm_client = normalize_client(client)
+        if member_id and row["from_member_id"] == member_id:
+            return False
+        if not member_id and row["from_client"] == norm_client:
+            return False
+        target = row["to_target"]
+        if target in ("all", "*"):
+            return True
+        if target == norm_client:
+            return True
+        if name and target == name:
+            return True
+        if member_id and target == member_id:
+            return True
+        return False
+
+    def _reader_keys(
+        self,
+        *,
+        client: str,
+        member_id: str | None = None,
+        session_key: str | None = None,
+    ) -> list[str]:
+        keys = [f"client:{normalize_client(client)}"]
+        if member_id:
+            keys.append(f"member:{member_id}")
+        if session_key:
+            keys.append(f"session:{session_key}")
+        return keys
+
+    def get_inbox(
+        self,
+        room: str,
+        *,
+        client: str,
+        name: str | None = None,
+        member_id: str | None = None,
+        thread_id: str | None = None,
+        unread_only: bool = True,
+        limit: int = 20,
+        mark_read: bool = True,
+        after_id: int = 0,
+    ) -> list[dict[str, Any]]:
+        norm_client = normalize_client(client)
+        keys = self._reader_keys(client=norm_client, member_id=member_id)
+        placeholders = ",".join("?" for _ in keys)
+        now = time.time()
+
+        with self._connect() as conn:
+            sql = "SELECT m.* FROM messages m WHERE m.room = ? AND m.id > ?"
+            params: list[Any] = [room, int(after_id)]
+            if thread_id:
+                sql += " AND m.thread_id = ?"
+                params.append(thread_id)
+            if unread_only:
+                sql += (
+                    f" AND NOT EXISTS ("
+                    f"   SELECT 1 FROM message_reads r"
+                    f"   WHERE r.message_id = m.id AND r.reader_key IN ({placeholders})"
+                    f" )"
+                )
+                params.extend(keys)
+            sql += " ORDER BY m.id ASC LIMIT ?"
+            params.append(max(1, min(int(limit), 200)))
+
+            rows = conn.execute(sql, params).fetchall()
+            matched = [
+                row
+                for row in rows
+                if self._matches_recipient(row, client=norm_client, name=name, member_id=member_id)
+            ]
+
+            if mark_read and matched:
+                for row in matched:
+                    for key in keys:
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO message_reads (message_id, reader_key, read_at)
+                            VALUES (?, ?, ?)
+                            """,
+                            (row["id"], key, now),
+                        )
+
+        return [_row_to_message(r) for r in matched]
+
+    def get_hook_pending(
+        self,
+        room: str,
+        *,
+        client: str,
+        session_key: str,
+        event: str,
+        require_expect_reply: bool = False,
+        mark_delivered: bool = True,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        """Fetch messages that are unread by this client AND not yet hook-delivered to this session."""
+        norm_client = normalize_client(client)
+        read_keys = self._reader_keys(client=norm_client, session_key=session_key)
+        placeholders = ",".join("?" for _ in read_keys)
+        now = time.time()
+
+        with self._connect() as conn:
+            sql = (
+                "SELECT m.* FROM messages m WHERE m.room = ? "
+                "AND m.from_client != ? "
+                f"AND NOT EXISTS (SELECT 1 FROM message_reads r WHERE r.message_id = m.id AND r.reader_key IN ({placeholders})) "
+                "AND NOT EXISTS (SELECT 1 FROM hook_deliveries d WHERE d.message_id = m.id AND d.session_key = ?) "
+            )
+            params: list[Any] = [room, norm_client, *read_keys, session_key]
+            if require_expect_reply:
+                sql += "AND m.expect_reply = 1 AND m.turn < m.max_turns "
+            sql += "ORDER BY m.id ASC LIMIT ?"
+            params.append(max(1, min(int(limit), 50)))
+
+            rows = conn.execute(sql, params).fetchall()
+            matched = [
+                row for row in rows if self._matches_recipient(row, client=norm_client)
+            ]
+
+            if mark_delivered and matched:
+                for row in matched:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO hook_deliveries (message_id, session_key, event, delivered_at)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (row["id"], session_key, event, now),
+                    )
+
+        return [_row_to_message(r) for r in matched]
+
+    def increment_stop_count(self, session_key: str, turn_token: str) -> int:
+        now = time.time()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT count FROM hook_stop_counts WHERE session_key = ? AND turn_token = ?",
+                (session_key, turn_token),
+            ).fetchone()
+            new_count = (int(row["count"]) + 1) if row else 1
+            conn.execute(
+                """
+                INSERT INTO hook_stop_counts (session_key, turn_token, count, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(session_key, turn_token) DO UPDATE SET
+                    count = excluded.count,
+                    updated_at = excluded.updated_at
+                """,
+                (session_key, turn_token, new_count, now),
+            )
+            return new_count
+
+    def wait_for_messages(
+        self,
+        room: str,
+        *,
+        identity: MemberIdentity,
+        thread_id: str | None = None,
+        timeout_seconds: float | None = 60.0,
+        poll_interval: float = 0.3,
+        mark_read: bool = True,
+        after_id: int = 0,
+    ) -> list[dict[str, Any]]:
+        deadline: float | None = (
+            None
+            if timeout_seconds is None
+            else time.monotonic() + max(0.0, float(timeout_seconds))
+        )
+        interval = max(0.05, float(poll_interval))
+        self.set_status(identity.member_id, "waiting")
+        last_hb = time.monotonic()
+        try:
+            while True:
+                msgs = self.get_inbox(
+                    room,
+                    client=identity.client,
+                    name=identity.name,
+                    member_id=identity.member_id,
+                    thread_id=thread_id,
+                    unread_only=True,
+                    mark_read=mark_read,
+                    after_id=after_id,
+                )
+                if msgs:
+                    return msgs
+                now_mono = time.monotonic()
+                if deadline is not None and now_mono >= deadline:
+                    return []
+                if now_mono - last_hb >= 5.0:
+                    self.set_status(identity.member_id, "waiting")
+                    last_hb = now_mono
+                sleep_for = (
+                    interval
+                    if deadline is None
+                    else min(interval, max(0.05, deadline - now_mono))
+                )
+                time.sleep(sleep_for)
+        finally:
+            self.set_status(identity.member_id, "active")
+
+    def get_history(
+        self,
+        room: str,
+        *,
+        thread_id: str | None = None,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if thread_id:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM (
+                        SELECT * FROM messages WHERE room = ? AND thread_id = ?
+                        ORDER BY id DESC LIMIT ?
+                    ) sub ORDER BY id ASC
+                    """,
+                    (room, thread_id, max(1, min(int(limit), 200))),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM (
+                        SELECT * FROM messages WHERE room = ?
+                        ORDER BY id DESC LIMIT ?
+                    ) sub ORDER BY id ASC
+                    """,
+                    (room, max(1, min(int(limit), 200))),
+                ).fetchall()
+        return [_row_to_message(r) for r in rows]
+
+    def list_rooms(self, limit: int = 20, online_ttl: float = ONLINE_TTL_SECONDS) -> list[dict[str, Any]]:
+        now = time.time()
+        cutoff = now - online_ttl
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    r.room,
+                    r.workspace,
+                    r.updated_at,
+                    (SELECT COUNT(*) FROM messages m WHERE m.room = r.room) AS message_count,
+                    (SELECT COUNT(*) FROM members mb WHERE mb.room = r.room AND mb.status != 'offline' AND mb.last_seen >= ?) AS online_members
+                FROM rooms r
+                ORDER BY r.updated_at DESC
+                LIMIT ?
+                """,
+                (cutoff, max(1, min(int(limit), 100))),
+            ).fetchall()
+        return [
+            {
+                "room": row["room"],
+                "workspace": row["workspace"],
+                "message_count": row["message_count"],
+                "online_members": row["online_members"],
+                "updated_at": row["updated_at"],
+            }
+            for row in rows
+        ]
+
+    def check_and_record_launch(
+        self,
+        room: str,
+        target_client: str,
+        launcher: str,
+        command_preview: str,
+        *,
+        cooldown_seconds: float = DEFAULT_LAUNCH_COOLDOWN_SECONDS,
+    ) -> tuple[bool, float]:
+        """Return (allowed, seconds_remaining_if_blocked)."""
+        now = time.time()
+        norm_target = normalize_client(target_client)
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT launched_at FROM launch_log WHERE room = ? AND target_client = ?",
+                (room, norm_target),
+            ).fetchone()
+            if row:
+                elapsed = now - float(row["launched_at"])
+                if elapsed < cooldown_seconds:
+                    return False, round(cooldown_seconds - elapsed, 1)
+            conn.execute(
+                """
+                INSERT INTO launch_log (room, target_client, launched_at, launcher, command_preview)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(room, target_client) DO UPDATE SET
+                    launched_at = excluded.launched_at,
+                    launcher = excluded.launcher,
+                    command_preview = excluded.command_preview
+                """,
+                (room, norm_target, now, launcher, command_preview),
+            )
+        return True, 0.0

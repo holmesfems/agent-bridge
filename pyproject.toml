@@ -1,0 +1,29 @@
+[project]
+name = "agent-bridge"
+version = "0.1.0"
+description = "Peer-to-peer local MCP bridge and plugin bundle enabling Antigravity, Claude Code, and Codex to collaborate via a shared SQLite hub, auto-trigger hooks, and visible interactive session launching."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = [
+    "mcp>=1.10",
+    "pydantic>=2.6",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+agent-bridge = "agent_bridge.cli:main"
+
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["agent_bridge*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
