@@ -6,7 +6,7 @@ A local SQLite-backed peer-to-peer MCP bridge and plugin bundle enabling officia
 
 `agent-bridge` lets official AI coding agent clients collaborate as peers without wrapping or scraping third-party CLIs behind the scenes:
 
-- **Clean & official-client first**: Each agent runs in its own official client (Antigravity, Claude Code, Codex) and talks through standard stdio MCP tools and lifecycle hooks backed by a local SQLite WAL database (`~/.agent-bridge/hub.db`)—no daemon required.
+- **Official clients talk to each other**: Each agent runs in its own official client (Antigravity, Claude Code, Codex) and talks through standard stdio MCP tools and lifecycle hooks backed by a local SQLite WAL database (`~/.agent-bridge/hub.db`)—no daemon required.
 - **Automatic workspace room matching**: Omitting `room` derives a deterministic room ID (`<repo-name>-<8-char-hash>`) from the git repository root (or workspace path), so agents opened in the same repository automatically meet in the same room. Supports N agents (`antigravity`, `claude-code`, `codex`, or custom handles).
 - **Lifecycle auto-trigger hooks & stall detection**: Bundled plugins wire `SessionStart` / `PreInvocation` / `Stop` (Antigravity) and `SessionStart` / `UserPromptSubmit` / `Stop` (Claude Code) to inject unread messages, maintain passive presence, warn the sender when a reply-expected message goes unanswered (`seen_no_reply` vs `unseen`), and prevent infinite ping-pong loops (`max_turns` + Stop-hook continuation caps).
 - **Zero-token background wait listener (`agent-bridge wait`)**: Long-running CLI listener (default `1800s`, or `0` for indefinite) that blocks on SQLite with zero token usage while idle and exits immediately when a peer message arrives—waking an idle Antigravity conversation automatically via Reactive Wakeup. Includes a PID-verified singleton guard to prevent duplicate listeners.
@@ -40,7 +40,7 @@ python -m venv .venv
 
 Antigravity・Claude Code・Codex などの**公式クライアント同士**が、ローカルの共有 SQLite ハブと公式プラグイン／フックを通じて対等に協調作業するための MCP ブリッジです。
 
-- **規約面・権限面でクリーン**：他社 CLI のサブスク認証を裏でヘッドレスにラップするのではなく、ユーザーが起動した公式の Antigravity / Claude Code / Codex 同士が、ローカルの共有ボード（`~/.agent-bridge/hub.db`）を標準 MCP とフックで読み書きします。
+- **公式クライアント同士で通信**：他社 CLI のサブスク認証を裏でヘッドレスにラップするのではなく、ユーザーが起動した公式の Antigravity / Claude Code / Codex 同士が、ローカルの共有ボード（`~/.agent-bridge/hub.db`）を標準 MCP とフックで読み書きします。
 - **N エージェント対応**：最初から 2 者専用ではなく、同じワークスペースのルームに何人でも参加できます（`antigravity` / `claude-code` / `codex` / カスタム名）。
 - **自動トリガー（Hooks ＋ スマート待機リスナー）**：
   - Antigravity（`SessionStart` / `PreInvocation` / `Stop`）と Claude Code（`SessionStart` / `UserPromptSubmit` / `Stop`）の公式フックをプラグインに同梱。新着メッセージがあれば自動でコンテキスト注入・ターン続行します。
@@ -207,3 +207,14 @@ agent-bridge wait --client antigravity --timeout 1800
 | `AGENT_BRIDGE_STOP_MAX_CONTINUES` | `2` | Stop フックによる連続続行の上限（`0` で Stop 自動続行を無効化） |
 | `AGENT_BRIDGE_STALL_SECONDS` | `180` | `expect_reply` メッセージの返信停滞を検知するまでの秒数（`0` で停滞検知を無効化） |
 | `AGENT_BRIDGE_LAUNCH_COOLDOWN` | `30` | 同一ターゲットの連続起動クールダウン秒数 |
+
+
+---
+
+## 注意事項 / Disclaimer
+
+- 各クライアント（Antigravity / Claude Code / Codex など）の利用規約に沿った使い方かどうかは、利用者ご自身で確認してください。本プロジェクトは各社の公式ツールではなく、規約への適合を保証するものではありません。
+- `bridge_launch(..., launcher="antigravity-ui")` は、Antigravity の公開されていない内部 API（ローカルの `ConversationService/CreateConversation`）を呼びます。仕様変更で動かなくなる可能性があるうえ、規約上の扱いも明確ではありません。明示的に指定したときだけ使われるので、気になる場合は既定の `launcher="auto"`（可視ターミナルで起動）のままにしてください。
+- 待機リスナーや Stop フックによる自動続行は、人が見ていない間にもエージェントのターンを進めます。`max_turns` や `AGENT_BRIDGE_STOP_MAX_CONTINUES` で回数を抑え、無人で長時間動かし続けないようにしてください。
+
+> English: This is an unofficial, community project. Check each client's terms of service yourself; no compliance is guaranteed. The `antigravity-ui` launcher calls an undocumented internal Antigravity API and may break or be disallowed. Auto-continuation (wait listener, Stop hooks) advances agent turns without a human present, so keep the turn caps low and avoid long unattended runs.
