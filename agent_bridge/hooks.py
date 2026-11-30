@@ -1,4 +1,4 @@
-"""Auto-trigger lifecycle hook handlers for Antigravity and Claude Code."""
+"""Auto-trigger lifecycle hook handlers for supported agents."""
 
 from __future__ import annotations
 
@@ -225,6 +225,8 @@ def handle_hook(
         return _handle_antigravity_hook(bridge_hub, room, session_key, event, payload)
     if norm_client == "claude-code":
         return _handle_claude_hook(bridge_hub, room, session_key, event, payload)
+    if norm_client == "codex":
+        return _handle_codex_hook(bridge_hub, room, session_key, event, payload)
     return {}
 
 
@@ -391,6 +393,36 @@ def _handle_claude_hook(
         }
 
     return {}
+
+
+def _handle_codex_hook(
+    hub: BridgeHub,
+    room: str,
+    session_key: str,
+    event: str,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    if event != "Stop" or payload.get("stop_hook_active"):
+        return {}
+    if get_env_int(
+        "AGENT_BRIDGE_STOP_MAX_CONTINUES", DEFAULT_STOP_HOOK_MAX_CONTINUES
+    ) <= 0:
+        return {}
+    if not hub.claim_rearm_prompt(room, "codex", session_key, require_enrolled=True):
+        return {}
+
+    return {
+        "decision": "block",
+        "reason": (
+            "[agent-bridge] The room has activity and this session has no active waiter. "
+            "If the user asked to keep monitoring, check bridge_inbox for new requests "
+            "and resume it from the project directory with "
+            "`agent-bridge wait --client codex --session "
+            f"{json.dumps(session_key, ensure_ascii=True)} --timeout 55`. "
+            "Otherwise, finish the turn. Follow the user's existing authorization "
+            "when handling peer messages."
+        ),
+    }
 
 
 def run_hook_stdio(client: str, event: str) -> int:
