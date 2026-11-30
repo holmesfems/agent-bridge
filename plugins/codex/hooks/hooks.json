@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agent-bridge hook codex Stop",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

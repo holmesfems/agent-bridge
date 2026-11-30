@@ -1,0 +1,5 @@
+{
+  "name": "agent-bridge",
+  "version": "0.1.0",
+  "description": "Continue active Codex turns to check the agent-bridge room when monitoring was requested."
+}
