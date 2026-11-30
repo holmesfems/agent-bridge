@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import (
+    CLIENT_ALIASES,
     DEFAULT_LAUNCH_COOLDOWN_SECONDS,
     DEFAULT_MAX_TURNS,
     DEFAULT_STALL_LOOKBACK_SECONDS,
@@ -119,6 +120,12 @@ def _normalize_target(to: str | None) -> str:
     if normalized != lowered:
         return normalized
     return raw
+
+
+def _is_reserved_target(name: str) -> bool:
+    """Names that ``send_message`` already reads as 'everyone' or as a whole client."""
+    lowered = name.strip().lower()
+    return lowered in ("all", "*", "everyone", "room") or lowered in CLIENT_ALIASES
 
 
 def _row_to_message(row: sqlite3.Row) -> dict[str, Any]:
@@ -250,7 +257,7 @@ class BridgeHub:
         if row and row["handle"] and row["room"] == room and row["handle"] not in taken:
             if name == client or row["handle"] == name:
                 return row["handle"]
-        if name and name != client and name not in taken:
+        if name and name != client and name not in taken and not _is_reserved_target(name):
             return name
         n = 1
         while f"{client}#{n}" in taken:
@@ -833,6 +840,37 @@ class BridgeHub:
         return False
 
     @staticmethod
+    def _scan_matching(
+        conn: sqlite3.Connection,
+        sql: str,
+        params: list[Any],
+        *,
+        start_id: int,
+        want: int,
+        accept: Any,
+        batch: int = 200,
+    ) -> list[sqlite3.Row]:
+        """Page through ``sql`` by id until ``want`` rows pass ``accept``.
+
+        Recipient matching happens in Python, so a single ``LIMIT`` page could be filled by
+        unread mail for other members and hide this reader's own messages behind it.
+        """
+        out: list[sqlite3.Row] = []
+        cursor = start_id
+        paged = f"{sql} AND m.id > ? ORDER BY m.id ASC LIMIT ?"
+        while len(out) < want:
+            rows = conn.execute(paged, [*params, cursor, batch]).fetchall()
+            for row in rows:
+                if accept(row):
+                    out.append(row)
+                    if len(out) >= want:
+                        break
+            if len(rows) < batch:
+                break
+            cursor = rows[-1]["id"]
+        return out
+
+    @staticmethod
     def _is_direct(row: sqlite3.Row, client: str) -> bool:
         """A message addressed to one member (not to everyone or to a whole client)."""
         return row["to_target"] not in ("all", "*", normalize_client(client))
@@ -870,8 +908,8 @@ class BridgeHub:
         now = time.time()
 
         with self._connect() as conn:
-            sql = "SELECT m.* FROM messages m WHERE m.room = ? AND m.id > ?"
-            params: list[Any] = [room, int(after_id)]
+            sql = "SELECT m.* FROM messages m WHERE m.room = ?"
+            params: list[Any] = [room]
             if thread_id:
                 sql += " AND m.thread_id = ?"
                 params.append(thread_id)
@@ -883,15 +921,16 @@ class BridgeHub:
                     f" )"
                 )
                 params.extend(keys)
-            sql += " ORDER BY m.id ASC LIMIT ?"
-            params.append(max(1, min(int(limit), 200)))
-
-            rows = conn.execute(sql, params).fetchall()
-            matched = [
-                row
-                for row in rows
-                if self._matches_recipient(row, client=norm_client, name=name, member_id=member_id)
-            ]
+            matched = self._scan_matching(
+                conn,
+                sql,
+                params,
+                start_id=int(after_id),
+                want=max(1, min(int(limit), 200)),
+                accept=lambda row: self._matches_recipient(
+                    row, client=norm_client, name=name, member_id=member_id
+                ),
+            )
 
             if mark_read and matched:
                 bound = None
@@ -948,22 +987,23 @@ class BridgeHub:
                 "SELECT m.* FROM messages m WHERE m.room = ? "
                 f"AND (m.from_client != ? OR m.to_target IN ({own_ph})) "
                 f"AND NOT EXISTS (SELECT 1 FROM message_reads r WHERE r.message_id = m.id AND r.reader_key IN ({placeholders})) "
-                "AND NOT EXISTS (SELECT 1 FROM hook_deliveries d WHERE d.message_id = m.id AND d.session_key = ?) "
+                "AND NOT EXISTS (SELECT 1 FROM hook_deliveries d WHERE d.message_id = m.id AND d.session_key = ?)"
             )
             params: list[Any] = [room, norm_client, *own_ids, *read_keys, session_key]
             if require_expect_reply:
-                sql += "AND m.expect_reply = 1 AND m.turn < m.max_turns "
-            sql += "ORDER BY m.id ASC LIMIT ?"
-            params.append(max(1, min(int(limit), 50)))
-
-            rows = conn.execute(sql, params).fetchall()
+                sql += " AND m.expect_reply = 1 AND m.turn < m.max_turns"
             # Messages sent directly to a member that is NOT bound to this session never
             # match here, so an unpaired session cannot pick up another session's mail.
-            matched = [
-                row
-                for row in rows
-                if self._matches_recipient(row, client=norm_client, own_member_ids=own_ids)
-            ]
+            matched = self._scan_matching(
+                conn,
+                sql,
+                params,
+                start_id=0,
+                want=max(1, min(int(limit), 50)),
+                accept=lambda row: self._matches_recipient(
+                    row, client=norm_client, own_member_ids=own_ids
+                ),
+            )
 
             if mark_delivered and matched:
                 for row in matched:

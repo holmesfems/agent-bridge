@@ -110,6 +110,28 @@ def test_explicit_session_binding_and_ambiguous_auto_bind(tmp_path: Path) -> Non
     assert [m["id"] for m in pending] == [msg["id"]]
 
 
+def test_reserved_names_do_not_become_handles(tmp_path: Path) -> None:
+    hub = BridgeHub(tmp_path / "hub.db")
+    for i, name in enumerate(["all", "everyone", "codex", "gemini"]):
+        joined = hub.join_room(ROOM, MemberIdentity(f"claude-code:mcp:{i}", "claude-code", name))
+        assert joined["handle"] == f"claude-code#{i + 1}"
+
+
+def test_own_mail_is_found_behind_a_full_page_of_other_mail(tmp_path: Path) -> None:
+    hub = BridgeHub(tmp_path / "hub.db")
+    a, _, _, _ = _two_claudes(hub)
+    hub.join_room(ROOM, MemberIdentity("claude-code:hook:s1", "claude-code", "claude-code"), session_key=None)
+    hub.bind_session(a.member_id, "claude-code:s1")
+    codex = MemberIdentity("codex:cli", "codex", "codex")
+    for i in range(250):
+        hub.send_message(ROOM, codex, to="antigravity", body=f"not for claude {i}")
+    mine = hub.send_message(ROOM, codex, to=a.member_id, body="mine")["message"]
+
+    hook = hub.get_hook_pending(ROOM, client="claude-code", session_key="claude-code:s1", event="Stop", mark_delivered=False)
+    assert [m["id"] for m in hook] == [mine["id"]]
+    assert [m["id"] for m in hub.get_inbox(ROOM, client="claude-code", member_id=a.member_id)] == [mine["id"]]
+
+
 def test_old_database_gets_new_member_columns(tmp_path: Path) -> None:
     db = tmp_path / "old.db"
     with sqlite3.connect(db) as conn:
