@@ -22,6 +22,7 @@ from .hooks import run_hook_stdio
 from .hub import BridgeHub, MemberIdentity
 from .launcher import launch_session
 from .server import run_server
+from .watch import watch_messages
 
 
 def _find_repo_plugins_dir() -> Path:
@@ -368,6 +369,29 @@ def _cmd_wait(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_watch(args: argparse.Namespace) -> int:
+    """Watch a room (optionally one sender/thread/kind) without marking anything read."""
+    hub = BridgeHub()
+    room, ws = resolve_room(room=args.room, workspace=args.workspace)
+    kinds = [k.strip() for k in (args.kinds or "").split(",") if k.strip()] or None
+    timeout = float("inf") if args.timeout <= 0 else float(args.timeout)
+    try:
+        result = watch_messages(
+            hub,
+            room,
+            sender=args.sender,
+            thread_id=args.thread_id,
+            kinds=kinds,
+            after_id=args.after_id,
+            timeout_seconds=timeout,
+            limit=args.limit,
+        )
+    except KeyboardInterrupt:
+        return 130
+    print(json.dumps({"room": room, "workspace": ws, **result}, indent=2, ensure_ascii=False))
+    return 0
+
+
 def _cmd_launch(args: argparse.Namespace) -> int:
     hub = BridgeHub()
     res = launch_session(
@@ -498,6 +522,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_wait.add_argument("--no-mark-read", action="store_true", help="Do not mark delivered messages as read")
     p_wait.add_argument("--force", action="store_true", help="Start even if another wait listener is already active in this room")
     p_wait.set_defaults(func=_cmd_wait)
+
+    p_watch = sub.add_parser(
+        "watch",
+        help="Watch a room for new messages from anyone (does not mark read; prints next_after_id to resume)",
+    )
+    p_watch.add_argument("--room", help="Explicit room ID")
+    p_watch.add_argument("--workspace", help="Workspace directory")
+    p_watch.add_argument("--from", dest="sender", help="Only messages from this member_id, client or name")
+    p_watch.add_argument("--thread-id", help="Only messages in this thread")
+    p_watch.add_argument("--kinds", help="Comma-separated kinds to keep (e.g. reply,review)")
+    p_watch.add_argument(
+        "--after-id", type=int, default=None,
+        help="Resume after this message id (0 = from the start; default: only messages newer than now)",
+    )
+    p_watch.add_argument("--timeout", type=float, default=1800.0, help="Max wait seconds (default: 1800; <=0 waits indefinitely)")
+    p_watch.add_argument("--limit", type=int, default=50, help="Max messages per call (default: 50)")
+    p_watch.set_defaults(func=_cmd_watch)
 
     p_launch = sub.add_parser("launch", help="Open a visible interactive session for a target agent")
     p_launch.add_argument("target", help="Target agent (claude-code, antigravity, codex)")

@@ -23,6 +23,7 @@ from .config import (
 )
 from .hub import BridgeHub, MemberIdentity
 from .launcher import launch_session
+from .watch import watch_messages
 
 INSTRUCTIONS = """\
 agent-bridge connects live AI coding agents (Antigravity, Claude Code, Codex, etc.)
@@ -330,6 +331,46 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
                 "messages": messages,
             }
         )
+
+    @mcp.tool()
+    def bridge_watch(
+        room: str | None = None,
+        sender: str | None = None,
+        thread_id: str | None = None,
+        kinds: list[str] | None = None,
+        after_id: int | None = None,
+        timeout_seconds: int = 60,
+        limit: int = 50,
+        workspace: str | None = None,
+    ) -> str:
+        """Watch a room for new messages from anyone, without marking them read.
+
+        Unlike bridge_wait (which consumes messages addressed to you), this observes the room:
+        use it to follow a peer or a thread. Pass the returned `next_after_id` as `after_id`
+        on the next call to continue exactly where you stopped.
+
+        Args:
+            room: Optional room ID (defaults to workspace room).
+            sender: Only messages from this member_id, client or name.
+            thread_id: Only messages in this thread.
+            kinds: Only these kinds (e.g. ['reply', 'review']).
+            after_id: Resume cursor. Omit to see only messages newer than now; 0 reads from the start.
+            timeout_seconds: Maximum wait in seconds (0..110). 0 checks once and returns.
+            limit: Maximum messages per call (1..200).
+            workspace: Optional workspace path.
+        """
+        resolved_room, _ = resolve_room(room=room, workspace=workspace)
+        result = watch_messages(
+            rt.hub,
+            resolved_room,
+            sender=sender,
+            thread_id=thread_id,
+            kinds=kinds,
+            after_id=after_id,
+            timeout_seconds=float(max(0, min(int(timeout_seconds), 110))),
+            limit=limit,
+        )
+        return _json({"room": resolved_room, **result})
 
     @mcp.tool()
     def bridge_history(
