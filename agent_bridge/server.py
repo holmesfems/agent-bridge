@@ -76,20 +76,34 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
         name: str | None = None,
         workspace: str | None = None,
         status: str = "active",
+        session_id: str | None = None,
     ) -> str:
         """Join an agent-bridge room, register online presence, and return peers + unread messages.
 
+        The result's `me.handle` (e.g. 'claude-code#2') is this session's own address: peers
+        can send to it to reach exactly this session even when several sessions of the same
+        app share the room.
+
         Args:
             room: Optional room ID. Defaults to a deterministic ID derived from the workspace git root.
-            name: Optional handle in this room (defaults to client name such as 'antigravity' or 'claude-code').
+            name: Optional custom handle in this room (defaults to '<client>#N').
             workspace: Optional workspace directory path used to derive the default room.
             status: Presence status ('active', 'waiting', or 'idle').
+            session_id: Optional host conversation/session ID, to pair this MCP member with
+                the host's hooks when automatic pairing is ambiguous (several sessions open).
         """
         if name and name.strip():
             rt.name = name.strip()
         resolved_room, resolved_ws = resolve_room(room=room, workspace=workspace)
         ident = rt.identity()
-        member = rt.hub.join_room(resolved_room, ident, workspace=resolved_ws, status=status)
+        sid = (session_id or "").strip() or os.environ.get("AGENT_BRIDGE_SESSION_ID", "").strip()
+        member = rt.hub.join_room(
+            resolved_room,
+            ident,
+            workspace=resolved_ws,
+            status=status,
+            session_key=f"{ident.client}:{sid}" if sid else None,
+        )
         peers = rt.hub.list_members(resolved_room, include_offline=False)
         unread = rt.hub.get_inbox(
             resolved_room,
@@ -160,7 +174,8 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
         """Send a message to another agent (or 'all') in the shared room.
 
         Args:
-            to: Target client/member name (e.g. 'claude-code', 'antigravity', 'codex', custom handle, or 'all').
+            to: 'all', a client name ('claude-code', 'antigravity', 'codex'; reaches every session of
+                that app), or one session's handle / member_id from bridge_who (e.g. 'claude-code#2').
             message: Text content of the message.
             room: Optional room ID (defaults to workspace room).
             kind: Message type: 'consult', 'review', 'reply', 'task', 'handoff', or 'note'.

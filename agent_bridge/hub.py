@@ -208,6 +208,116 @@ class BridgeHub:
     def _init_schema(self) -> None:
         with self._connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(members)").fetchall()}
+            # Columns added after the first release; older hub.db files get them in place.
+            if "handle" not in cols:
+                conn.execute("ALTER TABLE members ADD COLUMN handle TEXT")
+            if "session_key" not in cols:
+                conn.execute("ALTER TABLE members ADD COLUMN session_key TEXT")
+
+    def _assign_handle(
+        self,
+        conn: sqlite3.Connection,
+        room: str,
+        member_id: str,
+        client: str,
+        name: str,
+        now: float,
+    ) -> str | None:
+        """Pick a handle unique among the room's online members (hook/wait rows get none).
+
+        A custom ``name`` (one that is not just the client name) is used as is when free;
+        otherwise ``<client>#N`` with the smallest free N. An existing handle is kept while
+        no other online member holds it, so a peer's address stays stable across re-joins.
+        """
+        if _is_hook_member(member_id) or member_id.endswith(":wait"):
+            return None
+        cutoff = now - ONLINE_TTL_SECONDS
+        taken = {
+            r["handle"]
+            for r in conn.execute(
+                """
+                SELECT handle FROM members
+                WHERE room = ? AND member_id != ? AND handle IS NOT NULL
+                  AND status != 'offline' AND last_seen >= ?
+                """,
+                (room, member_id, cutoff),
+            ).fetchall()
+        }
+        row = conn.execute(
+            "SELECT handle, room FROM members WHERE member_id = ?", (member_id,)
+        ).fetchone()
+        if row and row["handle"] and row["room"] == room and row["handle"] not in taken:
+            if name == client or row["handle"] == name:
+                return row["handle"]
+        if name and name != client and name not in taken:
+            return name
+        n = 1
+        while f"{client}#{n}" in taken:
+            n += 1
+        return f"{client}#{n}"
+
+    def bind_session(self, member_id: str, session_key: str | None) -> None:
+        """Record which host session (hook ``session_key``) an MCP/CLI member belongs to."""
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE members SET session_key = ? WHERE member_id = ?",
+                (session_key or None, member_id),
+            )
+
+    def auto_bind_session(self, room: str, client: str, session_key: str) -> str | None:
+        """Bind ``session_key`` to the room's MCP member of ``client`` when that is unambiguous.
+
+        Only binds when exactly one online, still-unbound MCP member of the client exists and
+        this is the only online hook session of the client in the room. Returns the bound
+        member_id, or None when the pairing could be wrong (then direct messages to that
+        member are simply not hook-delivered, per the safe default).
+        """
+        norm_client = normalize_client(client)
+        cutoff = time.time() - ONLINE_TTL_SECONDS
+        with self._connect() as conn:
+            already = conn.execute(
+                "SELECT member_id FROM members WHERE room = ? AND session_key = ?",
+                (room, session_key),
+            ).fetchone()
+            if already:
+                return already["member_id"]
+            rows = conn.execute(
+                """
+                SELECT member_id, session_key FROM members
+                WHERE room = ? AND client = ? AND status != 'offline' AND last_seen >= ?
+                """,
+                (room, norm_client, cutoff),
+            ).fetchall()
+            mcp = [r for r in rows if ":mcp:" in r["member_id"]]
+            hooks = [r for r in rows if _is_hook_member(r["member_id"])]
+            if len(mcp) != 1 or mcp[0]["session_key"] or len(hooks) != 1:
+                return None
+            if hooks[0]["member_id"] != f"{norm_client}:hook:{session_key.split(':', 1)[-1]}":
+                return None
+            conn.execute(
+                "UPDATE members SET session_key = ? WHERE member_id = ?",
+                (session_key, mcp[0]["member_id"]),
+            )
+            return mcp[0]["member_id"]
+
+    def _session_member_ids(self, conn: sqlite3.Connection, session_key: str) -> list[str]:
+        rows = conn.execute(
+            "SELECT member_id FROM members WHERE session_key = ?", (session_key,)
+        ).fetchall()
+        return [r["member_id"] for r in rows]
+
+    def resolve_member(self, room: str, target: str) -> str | None:
+        """Map a handle or member_id in ``room`` to its member_id (None if it is neither)."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT member_id FROM members WHERE room = ? AND (member_id = ? OR handle = ?)
+                ORDER BY (member_id = ?) DESC, last_seen DESC LIMIT 1
+                """,
+                (room, target, target, target),
+            ).fetchone()
+        return row["member_id"] if row else None
 
     def _ensure_room(self, conn: sqlite3.Connection, room: str, workspace: str, now: float) -> None:
         conn.execute(
@@ -228,15 +338,19 @@ class BridgeHub:
         workspace: str = "",
         status: str = "active",
         pid: int | None = None,
+        session_key: str | None = None,
     ) -> dict[str, Any]:
         now = time.time()
         pid_val = pid if pid is not None else os.getpid()
+        norm_client = normalize_client(identity.client)
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             self._ensure_room(conn, room, workspace, now)
+            handle = self._assign_handle(conn, room, identity.member_id, norm_client, identity.name, now)
             conn.execute(
                 """
-                INSERT INTO members (member_id, room, client, name, workspace, status, pid, last_seen, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO members (member_id, room, client, name, workspace, status, pid, last_seen, created_at, handle, session_key)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(member_id) DO UPDATE SET
                     room = excluded.room,
                     client = excluded.client,
@@ -244,25 +358,30 @@ class BridgeHub:
                     workspace = CASE WHEN excluded.workspace != '' THEN excluded.workspace ELSE members.workspace END,
                     status = excluded.status,
                     pid = excluded.pid,
-                    last_seen = excluded.last_seen
+                    last_seen = excluded.last_seen,
+                    handle = excluded.handle,
+                    session_key = COALESCE(excluded.session_key, members.session_key)
                 """,
                 (
                     identity.member_id,
                     room,
-                    normalize_client(identity.client),
+                    norm_client,
                     identity.name,
                     workspace,
                     status,
                     pid_val,
                     now,
                     now,
+                    handle,
+                    session_key or None,
                 ),
             )
         return {
             "member_id": identity.member_id,
             "room": room,
-            "client": normalize_client(identity.client),
+            "client": norm_client,
             "name": identity.name,
+            "handle": handle,
             "workspace": workspace,
             "status": status,
             "last_seen": now,
@@ -328,6 +447,7 @@ class BridgeHub:
                 "room": row["room"],
                 "client": row["client"],
                 "name": row["name"],
+                "handle": row["handle"],
                 "workspace": row["workspace"],
                 "status": row["status"] if online else "offline",
                 "online": online,
@@ -355,10 +475,10 @@ class BridgeHub:
                 """
                 SELECT room, workspace, MAX(last_seen) AS last_seen FROM members
                 WHERE status != 'offline' AND last_seen >= ?
-                  AND (client = ? OR name = ? OR member_id = ?)
+                  AND (client = ? OR name = ? OR member_id = ? OR handle = ?)
                 GROUP BY room ORDER BY last_seen DESC
                 """,
-                (cutoff, norm, norm, norm),
+                (cutoff, norm, norm, norm, norm),
             ).fetchall()
         now = time.time()
         return [
@@ -433,7 +553,7 @@ class BridgeHub:
                 continue
             if norm == "all":
                 return True
-            if norm in (m["client"], m["name"], m["member_id"]):
+            if norm in (m["client"], m["name"], m["member_id"], m.get("handle")):
                 return True
         return False
 
@@ -606,6 +726,13 @@ class BridgeHub:
         file_list = [str(f).strip() for f in (files or []) if str(f).strip()]
         tid = thread_id.strip() if thread_id and thread_id.strip() else f"t-{uuid.uuid4().hex[:8]}"
 
+        if norm_to != "all":
+            # A handle (e.g. "claude-code#2") is stored as the member_id it points to, so the
+            # message keeps its recipient even if handles are later reassigned.
+            resolved = self.resolve_member(room, norm_to)
+            if resolved:
+                norm_to = resolved
+
         with self._connect() as conn:
             self._ensure_room(conn, room, workspace, now)
             row = conn.execute(
@@ -680,22 +807,35 @@ class BridgeHub:
         client: str,
         name: str | None = None,
         member_id: str | None = None,
+        own_member_ids: tuple[str, ...] = (),
     ) -> bool:
+        """Whether ``row`` is for this reader.
+
+        ``member_id`` plus ``own_member_ids`` are the reader's own member rows (for a hook:
+        the hook row and any MCP/CLI member bound to the same host session). A message sent
+        straight to one of them is delivered even from the same client, so two sessions of
+        one app can talk. Broadcasts and client-addressed messages from the reader's own
+        client are skipped, as before, so a session never gets its own app's echo.
+        """
         norm_client = normalize_client(client)
-        if member_id and row["from_member_id"] == member_id:
-            return False
-        if not member_id and row["from_client"] == norm_client:
+        own = {m for m in (member_id, *own_member_ids) if m}
+        if row["from_member_id"] in own:
             return False
         target = row["to_target"]
-        if target in ("all", "*"):
+        if target in own:
             return True
-        if target == norm_client:
+        if row["from_client"] == norm_client:
+            return False
+        if target in ("all", "*") or target == norm_client:
             return True
         if name and target == name:
             return True
-        if member_id and target == member_id:
-            return True
         return False
+
+    @staticmethod
+    def _is_direct(row: sqlite3.Row, client: str) -> bool:
+        """A message addressed to one member (not to everyone or to a whole client)."""
+        return row["to_target"] not in ("all", "*", normalize_client(client))
 
     def _reader_keys(
         self,
@@ -754,8 +894,23 @@ class BridgeHub:
             ]
 
             if mark_read and matched:
+                bound = None
+                if member_id:
+                    b = conn.execute(
+                        "SELECT session_key FROM members WHERE member_id = ?", (member_id,)
+                    ).fetchone()
+                    bound = b["session_key"] if b else None
                 for row in matched:
-                    for key in keys:
+                    if self._is_direct(row, norm_client) and member_id:
+                        # A direct message is read only by its own session: writing the
+                        # shared client:<client> key would hide it from that client's
+                        # other sessions too.
+                        row_keys = [f"member:{member_id}"]
+                        if bound:
+                            row_keys.append(f"session:{bound}")
+                    else:
+                        row_keys = keys
+                    for key in row_keys:
                         conn.execute(
                             """
                             INSERT OR IGNORE INTO message_reads (message_id, reader_key, read_at)
@@ -779,26 +934,35 @@ class BridgeHub:
     ) -> list[dict[str, Any]]:
         """Fetch messages that are unread by this client AND not yet hook-delivered to this session."""
         norm_client = normalize_client(client)
-        read_keys = self._reader_keys(client=norm_client, session_key=session_key)
-        placeholders = ",".join("?" for _ in read_keys)
         now = time.time()
+        session_id = session_key.split(":", 1)[-1]
+        hook_member = f"{norm_client}:hook:{session_id}"
 
         with self._connect() as conn:
+            own_ids = tuple(dict.fromkeys([hook_member, *self._session_member_ids(conn, session_key)]))
+            read_keys = self._reader_keys(client=norm_client, session_key=session_key)
+            read_keys += [f"member:{m}" for m in own_ids]
+            placeholders = ",".join("?" for _ in read_keys)
+            own_ph = ",".join("?" for _ in own_ids)
             sql = (
                 "SELECT m.* FROM messages m WHERE m.room = ? "
-                "AND m.from_client != ? "
+                f"AND (m.from_client != ? OR m.to_target IN ({own_ph})) "
                 f"AND NOT EXISTS (SELECT 1 FROM message_reads r WHERE r.message_id = m.id AND r.reader_key IN ({placeholders})) "
                 "AND NOT EXISTS (SELECT 1 FROM hook_deliveries d WHERE d.message_id = m.id AND d.session_key = ?) "
             )
-            params: list[Any] = [room, norm_client, *read_keys, session_key]
+            params: list[Any] = [room, norm_client, *own_ids, *read_keys, session_key]
             if require_expect_reply:
                 sql += "AND m.expect_reply = 1 AND m.turn < m.max_turns "
             sql += "ORDER BY m.id ASC LIMIT ?"
             params.append(max(1, min(int(limit), 50)))
 
             rows = conn.execute(sql, params).fetchall()
+            # Messages sent directly to a member that is NOT bound to this session never
+            # match here, so an unpaired session cannot pick up another session's mail.
             matched = [
-                row for row in rows if self._matches_recipient(row, client=norm_client)
+                row
+                for row in rows
+                if self._matches_recipient(row, client=norm_client, own_member_ids=own_ids)
             ]
 
             if mark_delivered and matched:
