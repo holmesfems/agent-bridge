@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import __version__
+from . import __version__, tasks
 from .config import (
     DEFAULT_STALL_SECONDS,
     get_bridge_home,
@@ -255,6 +255,22 @@ def _cmd_status(args: argparse.Namespace) -> int:
 def _cmd_rooms(args: argparse.Namespace) -> int:
     hub = BridgeHub()
     print(json.dumps({"rooms": hub.list_rooms(limit=args.limit)}, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_tasks(args: argparse.Namespace) -> int:
+    """Show the room's task board, or add a task with --add (for the human in the loop)."""
+    hub = BridgeHub()
+    room, ws = resolve_room(room=args.room, workspace=args.workspace)
+    if args.add:
+        result = tasks.create_task(
+            hub, room, title=args.add, body=args.body or "", deps=args.deps,
+            created_by=args.created_by, workspace=ws,
+        )
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0 if result.get("ok") else 1
+    items = tasks.list_tasks(hub, room, status=args.status, ready_only=args.ready)
+    print(json.dumps({"room": room, "count": len(items), "tasks": items}, indent=2, ensure_ascii=False))
     return 0
 
 
@@ -539,6 +555,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("--timeout", type=float, default=1800.0, help="Max wait seconds (default: 1800; <=0 waits indefinitely)")
     p_watch.add_argument("--limit", type=int, default=50, help="Max messages per call (default: 50)")
     p_watch.set_defaults(func=_cmd_watch)
+
+    p_tasks = sub.add_parser("tasks", help="Show the room's shared task board, or add a task with --add")
+    p_tasks.add_argument("--room", help="Explicit room ID")
+    p_tasks.add_argument("--workspace", help="Workspace directory")
+    p_tasks.add_argument("--status", choices=["open", "claimed", "done"], help="Only this status")
+    p_tasks.add_argument("--ready", action="store_true", help="Only tasks that can be claimed now")
+    p_tasks.add_argument("--add", metavar="TITLE", help="Create a task with this title instead of listing")
+    p_tasks.add_argument("--body", help="Task details (with --add)")
+    p_tasks.add_argument("--deps", nargs="*", default=None, help="IDs of existing tasks it depends on (with --add)")
+    p_tasks.add_argument("--created-by", default="human", help="Creator label (default: human)")
+    p_tasks.set_defaults(func=_cmd_tasks)
 
     p_launch = sub.add_parser("launch", help="Open a visible interactive session for a target agent")
     p_launch.add_argument("target", help="Target agent (claude-code, antigravity, codex)")
