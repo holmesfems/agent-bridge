@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/hero.jpg" alt="agent-bridge: three AI agents at their own laptops passing messages through a shared local hub" width="100%">
+</p>
+
 # agent-bridge
 
 A local SQLite-backed peer-to-peer MCP bridge and plugin bundle enabling official **Antigravity**, **Claude Code**, and **Codex** sessions to collaborate directly in the same workspace—via shared rooms, lifecycle auto-trigger hooks, a zero-token background wait listener, and visible interactive session launching.
