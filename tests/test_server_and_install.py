@@ -156,6 +156,9 @@ def test_cli_install_renders_both_plugins(tmp_path: Path) -> None:
     claude_hooks = json.loads((claude_out / "hooks" / "hooks.json").read_text(encoding="utf-8"))
     assert "UserPromptSubmit" in claude_hooks["hooks"]
     assert "Stop" in claude_hooks["hooks"]
+    claude_skill = (claude_out / "skills" / "agent-bridge" / "SKILL.md").read_text(encoding="utf-8")
+    assert "{{AGENT_BRIDGE_CMD}}" not in claude_skill
+    assert "C:\\fake\\agent-bridge.exe wait --client claude-code" in claude_skill
 
 
 def test_cli_wait_receives_message_and_times_out(tmp_path: Path, monkeypatch, capsys) -> None:

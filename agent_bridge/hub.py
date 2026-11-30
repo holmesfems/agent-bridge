@@ -105,6 +105,17 @@ CREATE TABLE IF NOT EXISTS launch_log (
     command_preview TEXT NOT NULL,
     PRIMARY KEY (room, target_client)
 );
+
+CREATE TABLE IF NOT EXISTS wait_rearm_state (
+    room TEXT NOT NULL,
+    session_key TEXT NOT NULL,
+    last_prompted_msg_id INTEGER,
+    paused INTEGER NOT NULL DEFAULT 0,
+    pause_reason TEXT NOT NULL DEFAULT '',
+    enrolled INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (room, session_key)
+);
 """
 
 
@@ -153,6 +164,37 @@ def _row_to_message(row: sqlite3.Row) -> dict[str, Any]:
 
 def _is_hook_member(member_id: str) -> bool:
     return ":hook:" in member_id
+
+
+def _is_wait_member(member_id: str) -> bool:
+    return member_id.endswith(":wait") or ":wait:" in member_id
+
+
+def normalize_session_ref(client: str, session: str | None) -> tuple[str | None, str | None]:
+    """Normalize a raw session ID or ``<client>:<session_id>`` key into ``(session_key, session_id)``."""
+    if not session:
+        return None, None
+    raw = session.strip()
+    if not raw:
+        return None, None
+    norm_client = normalize_client(client)
+    prefix = f"{norm_client}:"
+    if raw.startswith(prefix):
+        session_id = raw[len(prefix) :].strip()
+    else:
+        session_id = raw
+    if not session_id:
+        return None, None
+    return f"{norm_client}:{session_id}", session_id
+
+
+def waiter_member_id(client: str, session: str | None = None) -> str:
+    """Return the member_id used by a CLI ``wait`` listener (per-session when ``session`` is set)."""
+    norm_client = normalize_client(client)
+    _, session_id = normalize_session_ref(norm_client, session)
+    if session_id:
+        return f"{norm_client}:wait:{session_id}"
+    return f"{norm_client}:wait"
 
 
 def is_pid_alive(pid: int | None) -> bool:
@@ -237,7 +279,7 @@ class BridgeHub:
         otherwise ``<client>#N`` with the smallest free N. An existing handle is kept while
         no other online member holds it, so a peer's address stays stable across re-joins.
         """
-        if _is_hook_member(member_id) or member_id.endswith(":wait"):
+        if _is_hook_member(member_id) or _is_wait_member(member_id):
             return None
         cutoff = now - ONLINE_TTL_SECONDS
         taken = {
@@ -284,7 +326,11 @@ class BridgeHub:
         cutoff = time.time() - ONLINE_TTL_SECONDS
         with self._connect() as conn:
             already = conn.execute(
-                "SELECT member_id FROM members WHERE room = ? AND session_key = ?",
+                """
+                SELECT member_id FROM members
+                WHERE room = ? AND session_key = ?
+                  AND member_id NOT LIKE '%:wait' AND member_id NOT LIKE '%:wait:%'
+                """,
                 (room, session_key),
             ).fetchone()
             if already:
@@ -580,35 +626,183 @@ class BridgeHub:
         self,
         room: str,
         client: str,
+        session_key: str | None = None,
         *,
+        fallback_client_waiter: bool = False,
         stale_seconds: float = 30.0,
     ) -> dict[str, Any] | None:
-        """Return active CLI wait listener metadata for ``(room, client)`` if one is alive."""
+        """Return active CLI wait listener metadata if one is alive.
+
+        When ``session_key`` is given (either a raw session ID or ``<client>:<session_id>``),
+        checks that session's dedicated ``<client>:wait:<session_id>`` listener; set
+        ``fallback_client_waiter=True`` to also accept a legacy client-wide ``<client>:wait``.
+        When ``session_key`` is omitted, checks only ``<client>:wait``.
+        """
         norm_client = normalize_client(client)
-        member_id = f"{norm_client}:wait"
+        _, session_id = normalize_session_ref(norm_client, session_key)
+        candidates: list[str] = (
+            [f"{norm_client}:wait:{session_id}"] if session_id else [f"{norm_client}:wait"]
+        )
+        if session_id and fallback_client_waiter:
+            candidates.append(f"{norm_client}:wait")
         cutoff = time.time() - max(1.0, float(stale_seconds))
         with self._connect() as conn:
-            row = conn.execute(
+            for member_id in candidates:
+                row = conn.execute(
+                    """
+                    SELECT member_id, room, client, name, pid, status, last_seen
+                    FROM members
+                    WHERE member_id = ? AND room = ? AND status = 'waiting' AND last_seen >= ?
+                    """,
+                    (member_id, room, cutoff),
+                ).fetchone()
+                if not row:
+                    continue
+                pid = row["pid"]
+                if pid is not None and not is_pid_alive(int(pid)):
+                    continue
+                return {
+                    "member_id": row["member_id"],
+                    "room": row["room"],
+                    "client": row["client"],
+                    "name": row["name"],
+                    "pid": pid,
+                    "last_seen": float(row["last_seen"]),
+                }
+        return None
+
+    def pause_wait_rearm(
+        self,
+        room: str,
+        session_key: str,
+        *,
+        client: str | None = None,
+        reason: str = "user",
+    ) -> None:
+        """Record an explicit pause so Stop hooks do not prompt this session to re-arm ``wait``."""
+        norm_skey = (
+            normalize_session_ref(client, session_key)[0] if client else session_key.strip() or None
+        )
+        if not norm_skey:
+            return
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute(
                 """
-                SELECT member_id, room, client, name, pid, status, last_seen
-                FROM members
-                WHERE member_id = ? AND room = ? AND status = 'waiting' AND last_seen >= ?
+                INSERT INTO wait_rearm_state
+                    (room, session_key, last_prompted_msg_id, paused, pause_reason, enrolled, updated_at)
+                VALUES (?, ?, NULL, 1, ?, 0, ?)
+                ON CONFLICT(room, session_key) DO UPDATE SET
+                    paused = 1,
+                    pause_reason = excluded.pause_reason,
+                    updated_at = excluded.updated_at
                 """,
-                (member_id, room, cutoff),
+                (room, norm_skey, reason, now),
+            )
+
+    def resume_wait_rearm(
+        self,
+        room: str,
+        session_key: str,
+        *,
+        client: str | None = None,
+        enroll: bool = True,
+    ) -> None:
+        """Clear any explicit pause and optionally mark this session as enrolled in wait monitoring."""
+        norm_skey = (
+            normalize_session_ref(client, session_key)[0] if client else session_key.strip() or None
+        )
+        if not norm_skey:
+            return
+        now = time.time()
+        enroll_int = 1 if enroll else 0
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO wait_rearm_state
+                    (room, session_key, last_prompted_msg_id, paused, pause_reason, enrolled, updated_at)
+                VALUES (?, ?, NULL, 0, '', ?, ?)
+                ON CONFLICT(room, session_key) DO UPDATE SET
+                    paused = 0,
+                    pause_reason = '',
+                    enrolled = CASE WHEN excluded.enrolled = 1 THEN 1 ELSE wait_rearm_state.enrolled END,
+                    updated_at = excluded.updated_at
+                """,
+                (room, norm_skey, enroll_int, now),
+            )
+
+    def claim_rearm_prompt(
+        self,
+        room: str,
+        client: str,
+        session_key: str,
+        *,
+        require_enrolled: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Return online peers once if this session should be reminded to re-arm ``wait``.
+
+        Returns online peers (and records the prompt against the room's latest message id) only
+        when all conditions hold:
+        1. At least one peer from another client is online in ``room``.
+        2. No active wait listener is running for ``(room, client, session_key)``.
+        3. The session is not explicitly paused (e.g. via ``pause_wait_rearm`` / ``--stop``).
+        4. If ``require_enrolled`` is True, the session has previously opted into monitoring.
+        5. The room's latest message has not reached its ``max_turns`` cap with ``expect_reply=0``.
+        6. Either this session has never been prompted yet, or a new message has arrived in ``room``
+           since the last prompt.
+        """
+        norm_client = normalize_client(client)
+        norm_skey, _ = normalize_session_ref(norm_client, session_key)
+        if not norm_skey:
+            return []
+
+        peers = self.list_online_peers(room, exclude_client=norm_client)
+        if not peers:
+            return []
+        if self.get_active_waiter(room, norm_client, session_key=norm_skey) is not None:
+            return []
+
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            state = conn.execute(
+                """
+                SELECT last_prompted_msg_id, paused, enrolled
+                FROM wait_rearm_state
+                WHERE room = ? AND session_key = ?
+                """,
+                (room, norm_skey),
             ).fetchone()
-        if not row:
-            return None
-        pid = row["pid"]
-        if pid is not None and not is_pid_alive(int(pid)):
-            return None
-        return {
-            "member_id": row["member_id"],
-            "room": row["room"],
-            "client": row["client"],
-            "name": row["name"],
-            "pid": pid,
-            "last_seen": float(row["last_seen"]),
-        }
+            if state and state["paused"]:
+                return []
+            if require_enrolled and (not state or not state["enrolled"]):
+                return []
+
+            latest = conn.execute(
+                "SELECT id, turn, max_turns, expect_reply FROM messages WHERE room = ? ORDER BY id DESC LIMIT 1",
+                (room,),
+            ).fetchone()
+            latest_id = int(latest["id"]) if latest else 0
+            if latest and int(latest["turn"]) >= int(latest["max_turns"]) and not bool(latest["expect_reply"]):
+                return []
+
+            last_prompted = state["last_prompted_msg_id"] if state else None
+            if last_prompted is not None and latest_id <= int(last_prompted):
+                return []
+
+            enrolled_val = int(state["enrolled"]) if state else 0
+            conn.execute(
+                """
+                INSERT INTO wait_rearm_state
+                    (room, session_key, last_prompted_msg_id, paused, pause_reason, enrolled, updated_at)
+                VALUES (?, ?, ?, 0, '', ?, ?)
+                ON CONFLICT(room, session_key) DO UPDATE SET
+                    last_prompted_msg_id = excluded.last_prompted_msg_id,
+                    updated_at = excluded.updated_at
+                """,
+                (room, norm_skey, latest_id, enrolled_val, now),
+            )
+        return peers
 
     def claim_wait_hint_once(self, room: str, *, session_key: str) -> bool:
         """Record a one-time auto-wait hint marker per ``(session_key, room)``."""
@@ -896,6 +1090,7 @@ class BridgeHub:
         client: str,
         name: str | None = None,
         member_id: str | None = None,
+        session_key: str | None = None,
         thread_id: str | None = None,
         unread_only: bool = True,
         limit: int = 20,
@@ -903,11 +1098,24 @@ class BridgeHub:
         after_id: int = 0,
     ) -> list[dict[str, Any]]:
         norm_client = normalize_client(client)
-        keys = self._reader_keys(client=norm_client, member_id=member_id)
-        placeholders = ",".join("?" for _ in keys)
+        norm_skey, session_id = normalize_session_ref(norm_client, session_key)
         now = time.time()
 
         with self._connect() as conn:
+            own_ids_list: list[str] = []
+            if norm_skey:
+                if session_id:
+                    own_ids_list.append(f"{norm_client}:hook:{session_id}")
+                own_ids_list.extend(self._session_member_ids(conn, norm_skey))
+            own_member_ids = tuple(dict.fromkeys(m for m in own_ids_list if m and m != member_id))
+
+            keys = self._reader_keys(client=norm_client, member_id=member_id, session_key=norm_skey)
+            for own_id in own_member_ids:
+                k = f"member:{own_id}"
+                if k not in keys:
+                    keys.append(k)
+            placeholders = ",".join("?" for _ in keys)
+
             sql = "SELECT m.* FROM messages m WHERE m.room = ?"
             params: list[Any] = [room]
             if thread_id:
@@ -928,23 +1136,34 @@ class BridgeHub:
                 start_id=int(after_id),
                 want=max(1, min(int(limit), 200)),
                 accept=lambda row: self._matches_recipient(
-                    row, client=norm_client, name=name, member_id=member_id
+                    row,
+                    client=norm_client,
+                    name=name,
+                    member_id=member_id,
+                    own_member_ids=own_member_ids,
                 ),
             )
 
             if mark_read and matched:
-                bound = None
-                if member_id:
+                bound = norm_skey
+                if not bound and member_id:
                     b = conn.execute(
                         "SELECT session_key FROM members WHERE member_id = ?", (member_id,)
                     ).fetchone()
                     bound = b["session_key"] if b else None
+                own_set = {m for m in (member_id, *own_member_ids) if m}
                 for row in matched:
-                    if self._is_direct(row, norm_client) and member_id:
+                    if self._is_direct(row, norm_client) and (member_id or bound):
                         # A direct message is read only by its own session: writing the
                         # shared client:<client> key would hide it from that client's
                         # other sessions too.
-                        row_keys = [f"member:{member_id}"]
+                        row_keys = []
+                        if member_id:
+                            row_keys.append(f"member:{member_id}")
+                        if row["to_target"] in own_set:
+                            k = f"member:{row['to_target']}"
+                            if k not in row_keys:
+                                row_keys.append(k)
                         if bound:
                             row_keys.append(f"session:{bound}")
                     else:
@@ -1042,6 +1261,7 @@ class BridgeHub:
         room: str,
         *,
         identity: MemberIdentity,
+        session_key: str | None = None,
         thread_id: str | None = None,
         timeout_seconds: float | None = 60.0,
         poll_interval: float = 0.3,
@@ -1063,6 +1283,7 @@ class BridgeHub:
                     client=identity.client,
                     name=identity.name,
                     member_id=identity.member_id,
+                    session_key=session_key,
                     thread_id=thread_id,
                     unread_only=True,
                     mark_read=mark_read,

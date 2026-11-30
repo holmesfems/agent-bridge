@@ -1,4 +1,4 @@
-"""Auto-trigger lifecycle hook handlers for Antigravity and Claude Code."""
+"""Auto-trigger lifecycle hook handlers for supported agents."""
 
 from __future__ import annotations
 
@@ -125,12 +125,30 @@ def _stall_notice(hub: BridgeHub, room: str, client: str, session_key: str) -> s
     return _format_stall_notice(room, fresh)
 
 
-def _format_auto_wait_hint(room: str, peers: list[dict[str, Any]]) -> str:
+def _format_auto_wait_hint(
+    room: str,
+    peers: list[dict[str, Any]],
+    *,
+    client: str = "antigravity",
+    session_id: str | None = None,
+    for_stop: bool = False,
+) -> str:
     peer_labels = sorted({str(p.get("name") or p.get("client") or "peer") for p in peers})
+    session_flag = f" --session {session_id}" if session_id else ""
+    cmd = f"agent-bridge wait --client {client}{session_flag} --timeout 1800"
+    if for_stop:
+        return (
+            f"[agent-bridge] Active peer(s) are still online in room '{room}' ({', '.join(peer_labels)}), "
+            "and no background wait listener is running for this session. "
+            f"If collaboration is ongoing, start a background `{cmd}` task before ending your turn "
+            "so incoming peer messages wake this conversation automatically. "
+            f"If the user asked to stop listening, run `agent-bridge wait --client {client}{session_flag} --stop` "
+            "and then finish."
+        )
     return (
         f"[agent-bridge] Active peer(s) online in room '{room}' ({', '.join(peer_labels)}), "
         "and no background wait listener is running. "
-        "Start a background `agent-bridge wait --client antigravity --timeout 1800` task "
+        f"Start a background `{cmd}` task "
         "(per your agent-bridge rules) so incoming peer messages wake this conversation automatically."
     )
 
@@ -164,9 +182,14 @@ def _injection_notice(
         parts.append(stall)
     if include_auto_wait_hint:
         peers = hub.list_online_peers(room, exclude_client=client)
-        if peers and hub.get_active_waiter(room, client) is None:
+        if peers and hub.get_active_waiter(
+            room, client, session_key=session_key, fallback_client_waiter=True
+        ) is None:
             if hub.claim_wait_hint_once(room, session_key=session_key):
-                parts.append(_format_auto_wait_hint(room, peers))
+                session_id = session_key.split(":", 1)[-1]
+                parts.append(
+                    _format_auto_wait_hint(room, peers, client=client, session_id=session_id)
+                )
     return "\n\n".join(parts)
 
 
@@ -202,6 +225,8 @@ def handle_hook(
         return _handle_antigravity_hook(bridge_hub, room, session_key, event, payload)
     if norm_client == "claude-code":
         return _handle_claude_hook(bridge_hub, room, session_key, event, payload)
+    if norm_client == "codex":
+        return _handle_codex_hook(bridge_hub, room, session_key, event, payload)
     return {}
 
 
@@ -235,6 +260,9 @@ def _handle_antigravity_hook(
 
     if event == "Stop":
         reason = str(payload.get("terminationReason") or "NO_TOOL_CALL")
+        if reason == "USER_CANCELED":
+            hub.pause_wait_rearm(room, session_key, client="antigravity", reason="user_canceled")
+            return {}
         if reason != "NO_TOOL_CALL":
             return {}
 
@@ -261,7 +289,20 @@ def _handle_antigravity_hook(
             mark_delivered=False,
         )
         if not pending:
-            return {}
+            # No unread reply-expected message, but nudge once if the turn is about to go fully
+            # idle with online peers and no background wait listener armed for this session.
+            if payload.get("fullyIdle") is False or payload.get("continuationActive"):
+                return {}
+            peers = hub.claim_rearm_prompt(room, "antigravity", session_key)
+            if not peers:
+                return {}
+            session_id = session_key.split(":", 1)[-1]
+            return {
+                "decision": "continue",
+                "reason": _format_auto_wait_hint(
+                    room, peers, client="antigravity", session_id=session_id, for_stop=True
+                ),
+            }
 
         count = hub.increment_stop_count(session_key, turn_token)
         if count > max_continues:
@@ -326,7 +367,7 @@ def _handle_claude_hook(
             mark_delivered=False,
         )
         if not pending:
-            return {}
+            return _claude_rearm_block(hub, room, session_key)
 
         # Use the newest pending message ID as part of the turn token to avoid unbounded blocks
         turn_token = f"stop-{pending[-1]['thread_id']}"
@@ -352,6 +393,74 @@ def _handle_claude_hook(
         }
 
     return {}
+
+
+def _bridge_cli_prefix() -> str:
+    """The shell prefix that runs this same agent-bridge install (absolute path when known)."""
+    from .cli import _format_shell_command, _resolve_bridge_command  # cli imports this module
+
+    cmd, prefix_args = _resolve_bridge_command()
+    return _format_shell_command(cmd, prefix_args, [])
+
+
+def _format_claude_rearm_notice(room: str, peers: list[dict[str, Any]], session_id: str) -> str:
+    peer_labels = sorted({str(p.get("name") or p.get("client") or "peer") for p in peers})
+    base = f"{_bridge_cli_prefix()} wait --client claude-code --session {session_id}"
+    return (
+        f"[agent-bridge] Peer(s) are online in room '{room}' ({', '.join(peer_labels)}), "
+        "but no background wait listener is running for this session, so their messages "
+        "cannot wake you once this turn ends.\n"
+        "Before ending the turn, start this with the Bash tool and `run_in_background: true` "
+        "(do not wait on it in the foreground):\n"
+        f"  {base} --timeout 1800\n"
+        "When it exits you are re-invoked: read its JSON output and handle any messages "
+        "(bridge_inbox, then reply in the thread). Start it again only if it delivered "
+        'messages or printed `"rearm": true`. Do not start it again if it printed '
+        '`"already_running": true` or the thread hit max_turns. If the user asked you to stop '
+        f"listening, run `{base} --stop` instead and end the turn."
+    )
+
+
+def _claude_rearm_block(hub: BridgeHub, room: str, session_key: str) -> dict[str, Any]:
+    """Block the stop once (per new room activity) when this session would go deaf to peers."""
+    peers = hub.claim_rearm_prompt(room, "claude-code", session_key)
+    if not peers:
+        return {}
+    session_id = session_key.split(":", 1)[1]
+    return {
+        "decision": "block",
+        "reason": _format_claude_rearm_notice(room, peers, session_id),
+    }
+
+
+def _handle_codex_hook(
+    hub: BridgeHub,
+    room: str,
+    session_key: str,
+    event: str,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    if event != "Stop" or payload.get("stop_hook_active"):
+        return {}
+    if get_env_int(
+        "AGENT_BRIDGE_STOP_MAX_CONTINUES", DEFAULT_STOP_HOOK_MAX_CONTINUES
+    ) <= 0:
+        return {}
+    if not hub.claim_rearm_prompt(room, "codex", session_key, require_enrolled=True):
+        return {}
+
+    return {
+        "decision": "block",
+        "reason": (
+            "[agent-bridge] The room has activity and this session has no active waiter. "
+            "If the user asked to keep monitoring, check bridge_inbox for new requests "
+            "and resume it from the project directory with "
+            "`agent-bridge wait --client codex --session "
+            f"{json.dumps(session_key, ensure_ascii=True)} --timeout 55`. "
+            "Otherwise, finish the turn. Follow the user's existing authorization "
+            "when handling peer messages."
+        ),
+    }
 
 
 def run_hook_stdio(client: str, event: str) -> int:

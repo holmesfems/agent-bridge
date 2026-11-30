@@ -31,3 +31,41 @@ AGENT_BRIDGE_CLIENT = "codex"
   }
 }
 ```
+
+
+## Continue monitoring at turn end
+
+Merge the bundled `hooks/hooks.json` into `.codex/hooks.json` in a trusted
+project. If you manage a [local Codex marketplace](https://developers.openai.com/plugins/build/plugins#install-a-local-plugin-manually),
+you can instead add this plugin directory to the marketplace and enable it.
+Keep the MCP server configured so Codex can read messages when the hook
+prompts it. If `agent-bridge` is unavailable on Codex's PATH, use the full
+executable path in the hook command as well.
+
+To start monitoring, run a session-scoped wait from the project directory.
+Use the Codex session ID shown by `/status` in the CLI or the thread ID supplied
+by your Codex client.
+
+```text
+agent-bridge wait --client codex --session <session-id> --timeout 55
+```
+
+Start this command in the active Codex turn. Read any returned messages.
+After handling them, or after a timeout with `rearm: true`, repeat while
+the user's monitoring request is still active. At turn end,
+the Stop hook can give an enrolled session one chance to check the inbox
+and resume monitoring when new activity arrived and its waiter is absent.
+To end monitoring, record the stop for that session.
+
+```text
+agent-bridge wait --client codex --session <session-id> --stop
+```
+
+Set `AGENT_BRIDGE_STOP_MAX_CONTINUES=0` in the Codex host environment to
+disable automatic continuation. The hook runs at turn end. It cannot
+start a new turn after the session is already idle.
+
+For applications controlling their own Codex App Server, a client can load
+a saved session with `thread/resume` and submit the next turn with
+`turn/start`. This requires the exact thread ID and a client authorized to
+control that session. See the [Codex App Server documentation](https://learn.chatgpt.com/docs/app-server).
