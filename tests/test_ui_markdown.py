@@ -147,6 +147,28 @@ def test_review_findings_table_fence_and_deep_quotes() -> None:
 
 
 @pytestmark_node
+def test_agent_style_markdown_found_by_gemini() -> None:
+    url_ja, dunder, list_code, heading, pipe_cell = render(
+        "参照: https://example.com/a。詳細（https://example.com/b）",
+        "super().__init__() と __version__ と a__b__c",
+        "- item 1\n  ```py\n  x = 1\n  ```\n- item 2",
+        "### C# と F#",
+        "| code | note |\n|---|---|\n| `a | b` | pipe |",
+    )
+    # A URL stops at Japanese punctuation and full-width brackets.
+    assert '<a href="https://example.com/a" target="_blank" rel="noopener noreferrer">https://example.com/a</a>。詳細（' in url_ja
+    assert '>https://example.com/b</a>）</p>' in url_ja
+    # Python dunders are not bold.
+    assert dunder == "<p>super().__init__() と __version__ と a__b__c</p>"
+    # A fenced block inside a list item stays code in that item.
+    assert "<li>item 1<pre><code>x = 1</code></pre></li><li>item 2</li>" in list_code
+    # A trailing # that is part of the text stays.
+    assert heading == "<h5>C# と F#</h5>"
+    # A | inside inline code does not split the cell.
+    assert "<td><code>a | b</code></td><td>pipe</td>" in pipe_cell
+
+
+@pytestmark_node
 def test_snake_case_and_lone_symbols_are_not_formatting() -> None:
     [out] = render("bridge_send と list_tasks、2 * 3 * 4、file_*.py")
     assert out == "<p>bridge_send と list_tasks、2 * 3 * 4、file_*.py</p>"

@@ -1441,7 +1441,7 @@ UI_HTML = r"""<!DOCTYPE html>
     const FENCE = /^\s{0,3}(`{3,}|~{3,})\s*([\w+-]*)\s*$/;
     const FENCE_CLOSE = /^\s{0,3}(`{3,}|~{3,})\s*$/;
     const MAX_QUOTE_DEPTH = 8;
-    const HEADING = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/;
+    const HEADING = /^\s{0,3}(#{1,6})\s+(.*?)(?:\s+#+)?\s*$/;
     const HR = /^\s{0,3}([-*_])(\s*\1){2,}\s*$/;
     const QUOTE = /^\s{0,3}>\s?(.*)$/;
     const LIST = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/;
@@ -1449,10 +1449,12 @@ UI_HTML = r"""<!DOCTYPE html>
     const INLINE = [
       ["code", /`([^`\n]+)`/],
       ["link", /\[([^\]\n]+)\]\(([^)\s]+)\)/],
-      ["bold", /\*\*([^*\n](?:[^\n]*?[^*\n])?)\*\*|__([^_\n](?:[^\n]*?[^_\n])?)__/],
+      // Only ** makes bold: __name__ is far more often a Python dunder than emphasis.
+      ["bold", /\*\*([^*\n](?:[^\n]*?[^*\n])?)\*\*/],
       ["strike", /~~([^~\n]+)~~/],
       ["em", /\*([^*\s](?:[^*\n]*?[^*\s])?)\*|(?<![\w])_([^_\s](?:[^_\n]*?[^_\s])?)_(?![\w])/],
-      ["url", /https?:\/\/[^\s<>()\[\]]*[^\s<>()\[\].,;:!?'"]/],
+      // ASCII URL characters only, so a URL stops at Japanese text and full-width brackets.
+      ["url", /https?:\/\/[A-Za-z0-9\-._~:\/?#@!$&'*+,;=%]*[A-Za-z0-9\-_~\/#@$&*+=%]/],
     ];
 
     function safeHref(raw) {
@@ -1510,7 +1512,19 @@ UI_HTML = r"""<!DOCTYPE html>
       let s = line.trim();
       if (s.startsWith("|")) s = s.slice(1);
       if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
-      return s.split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, "|"));
+      // Split on | outside inline code; "\|" is a literal pipe.
+      const cells = [];
+      let cur = "";
+      let inCode = false;
+      for (let k = 0; k < s.length; k++) {
+        const ch = s[k];
+        if (ch === "\\" && s[k + 1] === "|") { cur += "|"; k++; continue; }
+        if (ch === "`") inCode = !inCode;
+        if (ch === "|" && !inCode) { cells.push(cur.trim()); cur = ""; continue; }
+        cur += ch;
+      }
+      cells.push(cur.trim());
+      return cells;
     }
 
     function isTableStart(lines, i) {
@@ -1568,6 +1582,23 @@ UI_HTML = r"""<!DOCTYPE html>
           // An indented, non-blank line continues the current item.
           if (stack.length && lines[j].trim() && /^\s{2,}/.test(lines[j])) {
             const li = stack[stack.length - 1].li;
+            const fm = FENCE.exec(lines[j]);
+            if (fm) {
+              // A fenced block inside the item: keep it as code under that item.
+              const pad = lines[j].length - lines[j].trimStart().length;
+              const body = [];
+              j++;
+              while (j < lines.length && !closesFence(lines[j], fm[1])) {
+                const raw = lines[j++];
+                const lead = raw.length - raw.trimStart().length;
+                body.push(raw.slice(Math.min(pad, lead)));
+              }
+              j++;
+              const pre = el("pre", "md-pre");
+              pre.appendChild(el("code", fm[2] ? "lang-" + fm[2] : "", body.join("\n")));
+              li.appendChild(pre);
+              continue;
+            }
             li.appendChild(document.createElement("br"));
             inline(lines[j].trim(), li);
             j++;
