@@ -599,7 +599,7 @@ def run_ui_server(
     return 0
 
 
-UI_HTML = """<!DOCTYPE html>
+UI_HTML = r"""<!DOCTYPE html>
 <html lang="ja" data-theme="dark">
 <head>
 <meta charset="utf-8">
@@ -887,6 +887,56 @@ UI_HTML = """<!DOCTYPE html>
     font-size: 13.5px;
     color: var(--text-primary);
   }
+  .msg-body.md { white-space: normal; line-height: 1.6; }
+  .msg-body.md > :first-child { margin-top: 0; }
+  .msg-body.md > :last-child { margin-bottom: 0; }
+  .md-p { margin: 0 0 8px; }
+  .md-h { margin: 12px 0 6px; line-height: 1.35; font-weight: 700; }
+  .md-h1 { font-size: 18px; }
+  .md-h2 { font-size: 16px; }
+  .md-h3 { font-size: 14.5px; }
+  .md-h4, .md-h5, .md-h6 { font-size: 13.5px; color: var(--text-secondary); }
+  .md-list { margin: 0 0 8px; padding-left: 22px; }
+  .md-list .md-list { margin: 2px 0; }
+  .md-task { list-style: none; margin-left: -18px; }
+  .md-code {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+  }
+  .md-pre {
+    margin: 0 0 8px;
+    padding: 10px 12px;
+    overflow-x: auto;
+    border-radius: 6px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.5;
+    white-space: pre;
+  }
+  .md-quote {
+    margin: 0 0 8px;
+    padding: 2px 0 2px 12px;
+    border-left: 3px solid var(--border);
+    color: var(--text-secondary);
+  }
+  .md-hr { border: none; border-top: 1px solid var(--border); margin: 10px 0; }
+  .md-table-wrap { overflow-x: auto; margin: 0 0 8px; }
+  .md-table-wrap table { border-collapse: collapse; font-size: 12.5px; }
+  .md-table-wrap th, .md-table-wrap td {
+    border: 1px solid var(--border);
+    padding: 4px 8px;
+    text-align: left;
+    vertical-align: top;
+  }
+  .md-table-wrap th { background: var(--bg-elevated); font-weight: 700; }
+  .msg-body.md a { color: var(--accent, #6ea8fe); text-decoration: underline; }
+  .msg-body.md del { opacity: 0.7; }
   .msg-files {
     margin-top: 8px;
     display: flex;
@@ -1384,6 +1434,297 @@ UI_HTML = """<!DOCTYPE html>
     return h || toVal;
   }
 
+  // md:begin — Markdown renderer (Issue #7).
+  // Builds DOM nodes only (createElement / createTextNode / textContent): raw HTML in a
+  // message is never parsed as HTML, so it shows as text and cannot run.
+  const md = (() => {
+    const FENCE = /^\s{0,3}(`{3,}|~{3,})\s*([\w+-]*)\s*$/;
+    const FENCE_CLOSE = /^\s{0,3}(`{3,}|~{3,})\s*$/;
+    const MAX_QUOTE_DEPTH = 8;
+    const HEADING = /^\s{0,3}(#{1,6})\s+(.*?)(?:\s+#+)?\s*$/;
+    const HR = /^\s{0,3}([-*_])(\s*\1){2,}\s*$/;
+    const QUOTE = /^\s{0,3}>\s?(.*)$/;
+    const LIST = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/;
+    const TABLE_SEP = /^\s*\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)*\|?\s*$/;
+    const INLINE = [
+      ["code", /`([^`\n]+)`/],
+      ["link", /\[([^\]\n]+)\]\(([^)\s]+)\)/],
+      // Only ** makes bold: __name__ is far more often a Python dunder than emphasis.
+      ["bold", /\*\*([^*\n](?:[^\n]*?[^*\n])?)\*\*/],
+      ["strike", /~~([^~\n]+)~~/],
+      ["em", /\*([^*\s](?:[^*\n]*?[^*\s])?)\*|(?<![\w])_([^_\s](?:[^_\n]*?[^_\s])?)_(?![\w])/],
+      // ASCII URL characters only, so a URL stops at Japanese text and full-width brackets.
+      ["url", /https?:\/\/[A-Za-z0-9\-._~:\/?#@!$&'*+,;=%]*[A-Za-z0-9\-_~\/#@$&*+=%]/],
+    ];
+
+    function safeHref(raw) {
+      try {
+        const u = new URL(raw);
+        return (u.protocol === "http:" || u.protocol === "https:") ? u.href : null;
+      } catch (_e) {
+        return null;
+      }
+    }
+
+    function link(text, href) {
+      const a = document.createElement("a");
+      a.href = href;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.textContent = text;
+      return a;
+    }
+
+    function inline(text, parent) {
+      let rest = String(text);
+      while (rest) {
+        let best = null;
+        for (const [kind, re] of INLINE) {
+          const m = re.exec(rest);
+          if (m && (best === null || m.index < best.m.index)) best = { kind, m };
+        }
+        if (!best) {
+          parent.appendChild(document.createTextNode(rest));
+          return;
+        }
+        const { kind, m } = best;
+        if (m.index > 0) parent.appendChild(document.createTextNode(rest.slice(0, m.index)));
+        if (kind === "code") {
+          parent.appendChild(el("code", "md-code", m[1]));
+        } else if (kind === "link") {
+          const href = safeHref(m[2]);
+          // A link with any other scheme (javascript:, data:, ...) stays as its plain text.
+          parent.appendChild(href ? link(m[1], href) : document.createTextNode(m[0]));
+        } else if (kind === "url") {
+          const href = safeHref(m[0]);
+          parent.appendChild(href ? link(m[0], href) : document.createTextNode(m[0]));
+        } else {
+          const tag = kind === "bold" ? "strong" : kind === "strike" ? "del" : "em";
+          const node = document.createElement(tag);
+          inline(m[1] !== undefined ? m[1] : m[2], node);
+          parent.appendChild(node);
+        }
+        rest = rest.slice(m.index + m[0].length);
+      }
+    }
+
+    function splitRow(line) {
+      let s = line.trim();
+      if (s.startsWith("|")) s = s.slice(1);
+      if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
+      // Split on | outside inline code; "\|" is a literal pipe.
+      const cells = [];
+      let cur = "";
+      let inCode = false;
+      for (let k = 0; k < s.length; k++) {
+        const ch = s[k];
+        if (ch === "\\" && s[k + 1] === "|") { cur += "|"; k++; continue; }
+        if (ch === "`") inCode = !inCode;
+        if (ch === "|" && !inCode) { cells.push(cur.trim()); cur = ""; continue; }
+        cur += ch;
+      }
+      cells.push(cur.trim());
+      return cells;
+    }
+
+    function isTableStart(lines, i) {
+      // GitHub rule: the delimiter row must have the same number of cells as the header,
+      // so "A | B" followed by a "---" rule is a paragraph and a rule, not a table.
+      if (i + 1 >= lines.length || !lines[i].includes("|")) return false;
+      const sep = lines[i + 1];
+      if (!TABLE_SEP.test(sep) || !sep.includes("-") || !sep.includes("|")) return false;
+      return splitRow(sep).length === splitRow(lines[i]).length;
+    }
+
+    function table(lines, i, out) {
+      const head = splitRow(lines[i]);
+      const aligns = splitRow(lines[i + 1]).map((c) =>
+        c.startsWith(":") && c.endsWith(":") ? "center" : c.endsWith(":") ? "right" : c.startsWith(":") ? "left" : "");
+      const wrap = el("div", "md-table-wrap");
+      const t = document.createElement("table");
+      const thead = document.createElement("thead");
+      const hr = document.createElement("tr");
+      head.forEach((c, k) => {
+        const th = document.createElement("th");
+        if (aligns[k]) th.style.textAlign = aligns[k];
+        inline(c, th);
+        hr.appendChild(th);
+      });
+      thead.appendChild(hr);
+      t.appendChild(thead);
+      const tbody = document.createElement("tbody");
+      let j = i + 2;
+      while (j < lines.length && lines[j].includes("|") && lines[j].trim()) {
+        const tr = document.createElement("tr");
+        const cells = splitRow(lines[j]);
+        for (let k = 0; k < head.length; k++) {
+          const td = document.createElement("td");
+          if (aligns[k]) td.style.textAlign = aligns[k];
+          inline(cells[k] || "", td);
+          tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+        j++;
+      }
+      t.appendChild(tbody);
+      wrap.appendChild(t);
+      out.appendChild(wrap);
+      return j;
+    }
+
+    function list(lines, i, out) {
+      // Stack of open lists by indent, so "  - child" nests under the item above it.
+      const stack = [];
+      let j = i;
+      while (j < lines.length) {
+        const m = LIST.exec(lines[j]);
+        if (!m) {
+          // An indented, non-blank line continues the current item.
+          if (stack.length && lines[j].trim() && /^\s{2,}/.test(lines[j])) {
+            const li = stack[stack.length - 1].li;
+            const fm = FENCE.exec(lines[j]);
+            if (fm) {
+              // A fenced block inside the item: keep it as code under that item.
+              const pad = lines[j].length - lines[j].trimStart().length;
+              const body = [];
+              j++;
+              while (j < lines.length && !closesFence(lines[j], fm[1])) {
+                const raw = lines[j++];
+                const lead = raw.length - raw.trimStart().length;
+                body.push(raw.slice(Math.min(pad, lead)));
+              }
+              j++;
+              const pre = el("pre", "md-pre");
+              pre.appendChild(el("code", fm[2] ? "lang-" + fm[2] : "", body.join("\n")));
+              li.appendChild(pre);
+              continue;
+            }
+            li.appendChild(document.createElement("br"));
+            inline(lines[j].trim(), li);
+            j++;
+            continue;
+          }
+          break;
+        }
+        const indent = m[1].replace(/\t/g, "    ").length;
+        const ordered = /\d/.test(m[2]);
+        while (stack.length && indent < stack[stack.length - 1].indent) stack.pop();
+        let top = stack[stack.length - 1];
+        if (!top || indent > top.indent || top.ordered !== ordered) {
+          if (top && indent === top.indent) stack.pop();
+          const listEl = document.createElement(ordered ? "ol" : "ul");
+          listEl.className = "md-list";
+          if (ordered) {
+            const start = parseInt(m[2], 10);
+            if (start !== 1) listEl.start = start;
+          }
+          const parentLi = stack.length ? stack[stack.length - 1].li : null;
+          (parentLi || out).appendChild(listEl);
+          top = { indent, ordered, listEl, li: null };
+          stack.push(top);
+        }
+        const li = document.createElement("li");
+        const task = /^\[([ xX])\]\s+(.*)$/.exec(m[3]);
+        if (task) {
+          li.className = "md-task";
+          li.appendChild(el("span", "md-check", task[1] === " " ? "☐ " : "☑ "));
+          inline(task[2], li);
+        } else {
+          inline(m[3], li);
+        }
+        top.listEl.appendChild(li);
+        top.li = li;
+        j++;
+      }
+      return j;
+    }
+
+    function closesFence(line, open) {
+      // Only a bare run of the same character, at least as long as the opening one,
+      // ends the block; "```js" inside a ```md block is just code.
+      const m = FENCE_CLOSE.exec(line);
+      return !!m && m[1][0] === open[0] && m[1].length >= open.length;
+    }
+
+    function blocks(src, out, depth = 0) {
+      const lines = String(src).replace(/\r\n?/g, "\n").split("\n");
+      let i = 0;
+      let para = null;
+      const endPara = () => { para = null; };
+      while (i < lines.length) {
+        const line = lines[i];
+        let m;
+        if ((m = FENCE.exec(line))) {
+          endPara();
+          const fence = m[1];
+          const body = [];
+          i++;
+          while (i < lines.length && !closesFence(lines[i], fence)) body.push(lines[i++]);
+          i++; // closing fence (or end of message)
+          const pre = el("pre", "md-pre");
+          const code = el("code", m[2] ? "lang-" + m[2] : "", body.join("\n"));
+          pre.appendChild(code);
+          out.appendChild(pre);
+          continue;
+        }
+        if (!line.trim()) { endPara(); i++; continue; }
+        if ((m = HEADING.exec(line))) {
+          endPara();
+          const h = document.createElement("h" + Math.min(6, m[1].length + 2));
+          h.className = "md-h md-h" + m[1].length;
+          inline(m[2], h);
+          out.appendChild(h);
+          i++;
+          continue;
+        }
+        if (HR.test(line)) { endPara(); out.appendChild(el("hr", "md-hr")); i++; continue; }
+        if (QUOTE.test(line)) {
+          endPara();
+          const quoted = [];
+          while (i < lines.length && (m = QUOTE.exec(lines[i]))) { quoted.push(m[1]); i++; }
+          const bq = el("blockquote", "md-quote");
+          if (depth + 1 >= MAX_QUOTE_DEPTH) {
+            // Past this depth the rest is shown as text, so a huge "> > > ..." stays cheap.
+            bq.appendChild(el("p", "md-p", quoted.join("\n")));
+          } else {
+            blocks(quoted.join("\n"), bq, depth + 1);
+          }
+          out.appendChild(bq);
+          continue;
+        }
+        if (isTableStart(lines, i)) {
+          endPara();
+          i = table(lines, i, out);
+          continue;
+        }
+        if (LIST.test(line)) { endPara(); i = list(lines, i, out); continue; }
+        if (!para) {
+          para = el("p", "md-p");
+          out.appendChild(para);
+        } else {
+          para.appendChild(document.createElement("br"));
+        }
+        inline(line, para);
+        i++;
+      }
+    }
+
+    return {
+      render(src) {
+        const frag = document.createDocumentFragment();
+        blocks(src, frag);
+        return frag;
+      },
+    };
+  })();
+  // md:end
+
+  function buildBody(msg) {
+    const body = el("div", "msg-body md");
+    body.appendChild(md.render(msg.body || ""));
+    return body;
+  }
+
   function buildMessageCard(msg) {
     const st = styleForClient(msg.from_client);
     let cardClass = "msg-card";
@@ -1417,8 +1758,9 @@ UI_HTML = """<!DOCTYPE html>
     meta.appendChild(el("span", "msg-time", "#" + msg.id + " · " + formatTime(msg.created_at)));
     main.appendChild(meta);
 
-    // Strictly use textContent to prevent XSS.
-    main.appendChild(el("div", "msg-body", msg.body));
+    // Markdown is built as DOM nodes (no HTML parsing); "原文" shows the raw text.
+    let bodyNode = buildBody(msg);
+    main.appendChild(bodyNode);
 
     if (Array.isArray(msg.files) && msg.files.length > 0) {
       const filesRow = el("div", "msg-files");
@@ -1446,6 +1788,17 @@ UI_HTML = """<!DOCTYPE html>
       dom.messageInput.focus();
     });
     actions.appendChild(replyBtn);
+    const rawBtn = el("button", "mini-btn", "原文");
+    rawBtn.type = "button";
+    rawBtn.title = "Markdown を整形せずに表示する";
+    rawBtn.addEventListener("click", () => {
+      const showRaw = !bodyNode.classList.contains("raw");
+      const next = showRaw ? el("div", "msg-body raw", msg.body) : buildBody(msg);
+      bodyNode.replaceWith(next);
+      bodyNode = next;
+      rawBtn.textContent = showRaw ? "整形" : "原文";
+    });
+    actions.appendChild(rawBtn);
     main.appendChild(actions);
 
     card.appendChild(main);
