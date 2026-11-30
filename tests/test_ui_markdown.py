@@ -133,6 +133,20 @@ def test_raw_html_and_unsafe_links_stay_text() -> None:
 
 
 @pytestmark_node
+def test_review_findings_table_fence_and_deep_quotes() -> None:
+    # Found by Codex in review.
+    not_table, fence, deep = render(
+        "A | B は比較\n---\n次",
+        "````md\n```js\nx\n```\n````\n後",
+        "> " * 3000 + "x",
+    )
+    assert "<table" not in not_table and "<hr></hr>" in not_table
+    assert fence.startswith("<pre><code>```js\nx\n```</code></pre>") and fence.endswith("<p>後</p>")
+    # Nesting stops at a fixed depth; the rest is shown as text.
+    assert deep.count("<blockquote>") == 8 and deep.endswith("x</p>" + "</blockquote>" * 8)
+
+
+@pytestmark_node
 def test_snake_case_and_lone_symbols_are_not_formatting() -> None:
     [out] = render("bridge_send と list_tasks、2 * 3 * 4、file_*.py")
     assert out == "<p>bridge_send と list_tasks、2 * 3 * 4、file_*.py</p>"

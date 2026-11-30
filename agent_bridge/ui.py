@@ -1438,7 +1438,9 @@ UI_HTML = r"""<!DOCTYPE html>
   // Builds DOM nodes only (createElement / createTextNode / textContent): raw HTML in a
   // message is never parsed as HTML, so it shows as text and cannot run.
   const md = (() => {
-    const FENCE = /^\s*(```|~~~)\s*([\w+-]*)\s*$/;
+    const FENCE = /^\s{0,3}(`{3,}|~{3,})\s*([\w+-]*)\s*$/;
+    const FENCE_CLOSE = /^\s{0,3}(`{3,}|~{3,})\s*$/;
+    const MAX_QUOTE_DEPTH = 8;
     const HEADING = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/;
     const HR = /^\s{0,3}([-*_])(\s*\1){2,}\s*$/;
     const QUOTE = /^\s{0,3}>\s?(.*)$/;
@@ -1509,6 +1511,15 @@ UI_HTML = r"""<!DOCTYPE html>
       if (s.startsWith("|")) s = s.slice(1);
       if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
       return s.split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, "|"));
+    }
+
+    function isTableStart(lines, i) {
+      // GitHub rule: the delimiter row must have the same number of cells as the header,
+      // so "A | B" followed by a "---" rule is a paragraph and a rule, not a table.
+      if (i + 1 >= lines.length || !lines[i].includes("|")) return false;
+      const sep = lines[i + 1];
+      if (!TABLE_SEP.test(sep) || !sep.includes("-") || !sep.includes("|")) return false;
+      return splitRow(sep).length === splitRow(lines[i]).length;
     }
 
     function table(lines, i, out) {
@@ -1597,7 +1608,14 @@ UI_HTML = r"""<!DOCTYPE html>
       return j;
     }
 
-    function blocks(src, out) {
+    function closesFence(line, open) {
+      // Only a bare run of the same character, at least as long as the opening one,
+      // ends the block; "```js" inside a ```md block is just code.
+      const m = FENCE_CLOSE.exec(line);
+      return !!m && m[1][0] === open[0] && m[1].length >= open.length;
+    }
+
+    function blocks(src, out, depth = 0) {
       const lines = String(src).replace(/\r\n?/g, "\n").split("\n");
       let i = 0;
       let para = null;
@@ -1610,7 +1628,7 @@ UI_HTML = r"""<!DOCTYPE html>
           const fence = m[1];
           const body = [];
           i++;
-          while (i < lines.length && !lines[i].trim().startsWith(fence)) body.push(lines[i++]);
+          while (i < lines.length && !closesFence(lines[i], fence)) body.push(lines[i++]);
           i++; // closing fence (or end of message)
           const pre = el("pre", "md-pre");
           const code = el("code", m[2] ? "lang-" + m[2] : "", body.join("\n"));
@@ -1634,11 +1652,16 @@ UI_HTML = r"""<!DOCTYPE html>
           const quoted = [];
           while (i < lines.length && (m = QUOTE.exec(lines[i]))) { quoted.push(m[1]); i++; }
           const bq = el("blockquote", "md-quote");
-          blocks(quoted.join("\n"), bq);
+          if (depth + 1 >= MAX_QUOTE_DEPTH) {
+            // Past this depth the rest is shown as text, so a huge "> > > ..." stays cheap.
+            bq.appendChild(el("p", "md-p", quoted.join("\n")));
+          } else {
+            blocks(quoted.join("\n"), bq, depth + 1);
+          }
           out.appendChild(bq);
           continue;
         }
-        if (line.includes("|") && i + 1 < lines.length && TABLE_SEP.test(lines[i + 1]) && lines[i + 1].includes("-")) {
+        if (isTableStart(lines, i)) {
           endPara();
           i = table(lines, i, out);
           continue;
