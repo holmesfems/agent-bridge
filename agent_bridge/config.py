@@ -133,13 +133,33 @@ def sanitize_room_name(room: str) -> str:
     return cleaned[:80] or "default"
 
 
+def _room_workspace_root(root: Path) -> Path:
+    """Use the main checkout for room IDs shared by linked Git worktrees."""
+    git_file = root / ".git"
+    if not git_file.is_file():
+        return root
+    try:
+        gitdir_line = git_file.read_text(encoding="utf-8").strip()
+        prefix = "gitdir: "
+        if not gitdir_line.startswith(prefix):
+            return root
+        gitdir = root / gitdir_line.removeprefix(prefix)
+        commondir = (gitdir / "commondir").read_text(encoding="utf-8").strip()
+        if commondir:
+            common = (gitdir / commondir).resolve()
+            if common.name == ".git" and common.is_dir():
+                return common.parent
+    except (OSError, UnicodeError, ValueError, RuntimeError):
+        return root
+    return root
+
+
 def derive_room_from_workspace(workspace: str | Path | None = None) -> str:
-    root_str = normalize_workspace(workspace)
-    root = Path(root_str)
+    root = _room_workspace_root(Path(normalize_workspace(workspace)))
     slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", root.name or "workspace").strip("-").lower()
     if not slug:
         slug = "workspace"
-    digest = hashlib.sha1(canonical_path_key(root_str).encode("utf-8")).hexdigest()[:8]
+    digest = hashlib.sha1(canonical_path_key(str(root)).encode("utf-8")).hexdigest()[:8]
     return f"{slug[:40]}-{digest}"
 
 

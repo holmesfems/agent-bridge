@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -11,6 +12,22 @@ from agent_bridge import hooks
 from agent_bridge.config import resolve_room
 from agent_bridge.hooks import handle_hook
 from agent_bridge.hub import BridgeHub, MemberIdentity
+
+
+def test_linked_worktree_shares_primary_checkout_room(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("AGENT_BRIDGE_ROOM", raising=False)
+    primary = tmp_path / "main checkout"
+    linked = tmp_path / "codex worktree"
+    admin = primary / ".git" / "worktrees" / "codex"
+    admin.mkdir(parents=True)
+    (linked / "nested").mkdir(parents=True)
+    (linked / ".git").write_text(f"gitdir: {os.path.relpath(admin, linked)}\n", encoding="utf-8")
+    (admin / "commondir").write_text("../..\n", encoding="utf-8")
+
+    room, _ = resolve_room(workspace=str(primary))
+    monkeypatch.chdir(linked / "nested")
+    assert resolve_room() == (room, str(linked.resolve()))
+    assert resolve_room(room="private")[0] == "private"
 
 
 def test_hook_and_mcp_entries_fold_into_one_member(tmp_path: Path) -> None:
