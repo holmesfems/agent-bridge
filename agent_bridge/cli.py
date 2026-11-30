@@ -274,6 +274,31 @@ def _cmd_tasks(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_ui(args: argparse.Namespace) -> int:
+    """Serve the local chat UI (loopback only) and open it in the browser."""
+    from .ui import DEFAULT_UI_PORT, run_ui_server
+
+    port = DEFAULT_UI_PORT if args.port is None else args.port
+    try:
+        return run_ui_server(
+            host=args.host,
+            port=port,
+            room=args.room,
+            workspace=args.workspace,
+            open_browser=not args.no_browser,
+        )
+    except ValueError as exc:  # non-loopback host
+        print(f"agent-bridge ui: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(
+            f"agent-bridge ui: could not listen on {args.host}:{port} ({exc}). "
+            "Another app may be using that port; try --port <number>.",
+            file=sys.stderr,
+        )
+        return 1
+
+
 def _cmd_send(args: argparse.Namespace) -> int:
     hub = BridgeHub()
     room, ws = resolve_room(room=args.room, workspace=args.workspace)
@@ -566,6 +591,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_tasks.add_argument("--deps", nargs="*", default=None, help="IDs of existing tasks it depends on (with --add)")
     p_tasks.add_argument("--created-by", default="human", help="Creator label (default: human)")
     p_tasks.set_defaults(func=_cmd_tasks)
+
+    p_ui = sub.add_parser("ui", help="Open the local chat UI to watch and join agent conversations")
+    p_ui.add_argument("--host", default="127.0.0.1", help="Loopback address to listen on (default: 127.0.0.1)")
+    p_ui.add_argument("--port", type=int, default=None, help="Port to listen on (default: the UI's built-in port)")
+    p_ui.add_argument("--room", help="Room to show first (default: this workspace's room)")
+    p_ui.add_argument("--workspace", help="Workspace directory used to pick the default room")
+    p_ui.add_argument("--no-browser", action="store_true", help="Do not open the browser automatically")
+    p_ui.set_defaults(func=_cmd_ui)
 
     p_launch = sub.add_parser("launch", help="Open a visible interactive session for a target agent")
     p_launch.add_argument("target", help="Target agent (claude-code, antigravity, codex)")
