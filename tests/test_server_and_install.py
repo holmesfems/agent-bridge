@@ -84,6 +84,38 @@ def test_mcp_peer_to_peer_round_trip(tmp_path: Path, monkeypatch) -> None:
     assert rooms["count"] >= 1
 
 
+def test_mcp_launch_disabled_by_default_and_opt_in(tmp_path: Path, monkeypatch) -> None:
+    hub = BridgeHub(tmp_path / "hub.db")
+    ws = str(tmp_path)
+
+    monkeypatch.setenv("AGENT_BRIDGE_CLIENT", "claude-code")
+    monkeypatch.delenv("AGENT_BRIDGE_ENABLE_LAUNCH", raising=False)
+    mcp_default = create_server(hub=hub)
+    default_tools = {t.name for t in asyncio.run(mcp_default.list_tools())}
+    assert "bridge_launch" not in default_tools
+
+    # auto_launch=True on bridge_send must NOT spawn a session when disabled
+    sent = _call_tool(
+        mcp_default,
+        "bridge_send",
+        {
+            "to": "antigravity",
+            "message": "ping",
+            "auto_launch": True,
+            "workspace": ws,
+        },
+    )
+    assert sent["ok"] is True
+    assert sent["launch"]["ok"] is False
+    assert sent["launch"]["disabled"] is True
+
+    # Opt-in via AGENT_BRIDGE_ENABLE_LAUNCH=1 exposes bridge_launch again
+    monkeypatch.setenv("AGENT_BRIDGE_ENABLE_LAUNCH", "1")
+    mcp_opt_in = create_server(hub=hub)
+    opt_in_tools = {t.name for t in asyncio.run(mcp_opt_in.list_tools())}
+    assert "bridge_launch" in opt_in_tools
+
+
 def test_cli_install_renders_both_plugins(tmp_path: Path) -> None:
     agy_out = tmp_path / "agy-plugin"
     claude_out = tmp_path / "claude-plugin"

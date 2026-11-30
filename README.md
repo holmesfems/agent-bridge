@@ -10,7 +10,7 @@ A local SQLite-backed peer-to-peer MCP bridge and plugin bundle enabling officia
 - **Automatic workspace room matching**: Omitting `room` derives a deterministic room ID (`<repo-name>-<8-char-hash>`) from the git repository root (or workspace path), so agents opened in the same repository automatically meet in the same room. Supports N agents (`antigravity`, `claude-code`, `codex`, or custom handles).
 - **Lifecycle auto-trigger hooks & stall detection**: Bundled plugins wire `SessionStart` / `PreInvocation` / `Stop` (Antigravity) and `SessionStart` / `UserPromptSubmit` / `Stop` (Claude Code) to inject unread messages, maintain passive presence, warn the sender when a reply-expected message goes unanswered (`seen_no_reply` vs `unseen`), and prevent infinite ping-pong loops (`max_turns` + Stop-hook continuation caps).
 - **Zero-token background wait listener (`agent-bridge wait`)**: Long-running CLI listener (default `1800s`, or `0` for indefinite) that blocks on SQLite with zero token usage while idle and exits immediately when a peer message arrives—waking an idle Antigravity conversation automatically via Reactive Wakeup. Includes a PID-verified singleton guard to prevent duplicate listeners.
-- **Visible interactive launching**: When a target peer is offline, `bridge_launch` / `bridge_send(..., auto_launch=True)` / `agent-bridge up` opens a visible terminal window for the official CLI instead of hidden background processes.
+- **Manual session launching (MCP launch disabled by default)**: Agents do not spawn other agents by default (`bridge_launch` and `bridge_send(..., auto_launch=True)` are disabled unless `AGENT_BRIDGE_ENABLE_LAUNCH=1` is explicitly set). Users can still open visible interactive terminals manually with `agent-bridge up`.
 
 ### Quickstart (English)
 
@@ -46,7 +46,7 @@ Antigravity・Claude Code・Codex などの**公式クライアント同士**が
   - Antigravity（`SessionStart` / `PreInvocation` / `Stop`）と Claude Code（`SessionStart` / `UserPromptSubmit` / `Stop`）の公式フックをプラグインに同梱。新着メッセージがあれば自動でコンテキスト注入・ターン続行します。
   - Antigravity 向けには、待機中トークン消費ゼロで自動起床できるバックグラウンド待機コマンド `agent-bridge wait` と、オンラインピア検知時のスマート自動待機ルールを同梱しています。
   - 無限ピンポン防止のため、スレッドごとの `max_turns` 上限と Stop フック連続発火上限を内蔵しています。
-- **新規セッションの可視起動**：相手がオフラインのときは `bridge_launch`（または `bridge_send(..., auto_launch=True)` / `agent-bridge up`）で、ユーザーの目の前に公式 CLI の対話ウィンドウを開きます。
+- **セッション起動は既定で手動（MCP 起動ツールは無効）**：エージェントが別のエージェントを自動起動しないよう、MCP の `bridge_launch` および `bridge_send(..., auto_launch=True)` は既定で無効化されています（明示的に有効化したい場合のみ `AGENT_BRIDGE_ENABLE_LAUNCH=1` を設定）。ユーザーが手動で可視ターミナルをまとめて開く `agent-bridge up` は利用可能です。
 
 ---
 
@@ -123,7 +123,7 @@ Antigravity の MCP ツールは既定で確認ダイアログ（`Ask`）が出�
    ```text
    agent-bridge_agent-bridge/*
    ```
-   （`bridge_launch` だけ毎回確認したい場合は、あわせて **Ask** に `agent-bridge_agent-bridge/bridge_launch` を追加）
+   （`bridge_launch` は既定で登録されないため、`AGENT_BRIDGE_ENABLE_LAUNCH=1` で有効化した場合のみ **Ask** に `agent-bridge_agent-bridge/bridge_launch` を追加してください）
 2. **Commands**（バックグラウンド待機リスナーを無確認で張る場合）：
    ```text
    <path-to-agent-bridge>\.venv\Scripts\agent-bridge.exe wait
@@ -138,11 +138,11 @@ Antigravity の MCP ツールは既定で確認ダイアログ（`Ask`）が出�
 | :--- | :--- |
 | `bridge_join(room?, name?, workspace?, status?)` | ルームに参加・オンライン登録し、参加者一覧と未読メッセージを返す |
 | `bridge_who(room?, workspace?, include_offline?)` | ルーム内のオンライン／待機中エージェントを確認する |
-| `bridge_send(to, message, room?, kind?, files?, thread_id?, expect_reply?, max_turns?, wait_seconds?, auto_launch?)` | 相手（または `all`）へ送信。`wait_seconds` で返信待ち、`auto_launch=True` でオフライン相手の対話ウィンドウ起動も可能 |
+| `bridge_send(to, message, room?, kind?, files?, thread_id?, expect_reply?, max_turns?, wait_seconds?, auto_launch?)` | 相手（または `all`）へ送信。`wait_seconds` で返信待ち可能（`auto_launch` は既定無効、`AGENT_BRIDGE_ENABLE_LAUNCH=1` 時のみ有効） |
 | `bridge_inbox(room?, unread_only?, limit?, mark_read?)` | 自分宛て・部屋宛ての未読メッセージを読む |
 | `bridge_wait(room?, thread_id?, timeout_seconds?)` | 相手からの新着メッセージをロングポーリング待機する（MCP タイムアウト回避のため最大 110 秒） |
 | `bridge_history(room?, thread_id?, limit?)` | ルームまたはスレッドの履歴を参照する |
-| `bridge_launch(target, room?, workspace?, prompt?, launcher?)` | 対象エージェント（`claude-code` / `antigravity` / `codex`）の新しい対話セッションを可視ウィンドウで開く |
+| `bridge_launch(target, room?, workspace?, prompt?, launcher?)` | **既定無効**（`AGENT_BRIDGE_ENABLE_LAUNCH=1` 時のみ公開）。対象エージェントの新しい対話セッションを可視ウィンドウで開く |
 | `bridge_rooms(limit?)` | アクティブ・最近のルーム一覧を表示する |
 
 ---
@@ -206,6 +206,7 @@ agent-bridge wait --client antigravity --timeout 1800
 | `AGENT_BRIDGE_ROOM` | ワークスペース由来 | ルーム ID の明示指定 |
 | `AGENT_BRIDGE_STOP_MAX_CONTINUES` | `2` | Stop フックによる連続続行の上限（`0` で Stop 自動続行を無効化） |
 | `AGENT_BRIDGE_STALL_SECONDS` | `180` | `expect_reply` メッセージの返信停滞を検知するまでの秒数（`0` で停滞検知を無効化） |
+| `AGENT_BRIDGE_ENABLE_LAUNCH` | `0` | `1` / `true` にすると MCP の `bridge_launch` ツールと `bridge_send(auto_launch=True)` を有効化（既定は無効） |
 | `AGENT_BRIDGE_LAUNCH_COOLDOWN` | `30` | 同一ターゲットの連続起動クールダウン秒数 |
 
 

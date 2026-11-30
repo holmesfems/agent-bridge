@@ -108,8 +108,8 @@ def _format_stall_notice(room: str, stalled: list[dict[str, Any]]) -> str:
         if item.get("body_preview"):
             lines.append(f"  \"{item['body_preview']}\"")
     lines.append(
-        "Tell the user so they can check the peer's window (approve a pending prompt, or relaunch it with "
-        "bridge_launch). Do not resend the same message automatically."
+        "Tell the user so they can check the peer's window (approve a pending prompt, or open/check "
+        "the peer session manually). Do not resend the same message automatically."
     )
     return "\n".join(lines)
 

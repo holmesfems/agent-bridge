@@ -2,8 +2,8 @@
 name: agent-bridge
 description: >-
   Collaborate peer-to-peer with live Claude Code, Codex, or other Antigravity
-  sessions in the same workspace via the agent-bridge MCP tools, auto-trigger
-  hooks, and visible interactive session launcher.
+  sessions in the same workspace via the agent-bridge MCP tools and auto-trigger
+  hooks.
 ---
 
 # Agent Bridge Workflow (Antigravity)
@@ -15,7 +15,7 @@ Use the `agent-bridge` MCP tools to coordinate with other live agents working in
 ### 1. Check who is online & consult a peer
 1. Call `bridge_who()` (defaults to a deterministic room derived from the workspace git root).
 2. Send a focused message with `bridge_send(to="claude-code", message="...", files=["path/to/file.py"], wait_seconds=60)`.
-   - If the peer is offline and you want to bring up a visible interactive terminal for the user, pass `auto_launch=True` or call `bridge_launch(target="claude-code")`.
+   - If the peer is offline, ask the user to start that peer's session manually (MCP session launching is disabled by default).
 
 ### 2. Respond to auto-triggered peer messages
 - Lifecycle hooks (`SessionStart`, `PreInvocation`, `Stop`) automatically notify you when a peer sends a message to this workspace room.

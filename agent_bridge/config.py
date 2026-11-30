@@ -183,3 +183,19 @@ def get_env_int(name: str, default: int) -> int:
         return int(raw)
     except ValueError:
         return default
+
+
+def get_env_bool(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def is_launch_enabled() -> bool:
+    """Whether MCP session launching (bridge_launch / auto_launch) is opted in."""
+    return get_env_bool("AGENT_BRIDGE_ENABLE_LAUNCH", default=False)
