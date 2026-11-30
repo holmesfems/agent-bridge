@@ -194,6 +194,9 @@ def handle_hook(
         workspace=resolved_ws,
         status="active",
     )
+    # Pair this host session with its MCP member when only one pairing is possible, so
+    # messages sent to that member's handle reach this conversation through the hooks.
+    bridge_hub.auto_bind_session(room, norm_client, session_key)
 
     if norm_client == "antigravity":
         return _handle_antigravity_hook(bridge_hub, room, session_key, event, payload)

@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import __version__
+from . import __version__, tasks
 from .config import (
     DEFAULT_STALL_SECONDS,
     get_bridge_home,
@@ -22,6 +22,7 @@ from .hooks import run_hook_stdio
 from .hub import BridgeHub, MemberIdentity
 from .launcher import launch_session
 from .server import run_server
+from .watch import watch_messages
 
 
 def _find_repo_plugins_dir() -> Path:
@@ -257,6 +258,22 @@ def _cmd_rooms(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_tasks(args: argparse.Namespace) -> int:
+    """Show the room's task board, or add a task with --add (for the human in the loop)."""
+    hub = BridgeHub()
+    room, ws = resolve_room(room=args.room, workspace=args.workspace)
+    if args.add:
+        result = tasks.create_task(
+            hub, room, title=args.add, body=args.body or "", deps=args.deps,
+            created_by=args.created_by, workspace=ws,
+        )
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0 if result.get("ok") else 1
+    items = tasks.list_tasks(hub, room, status=args.status, ready_only=args.ready)
+    print(json.dumps({"room": room, "count": len(items), "tasks": items}, indent=2, ensure_ascii=False))
+    return 0
+
+
 def _cmd_send(args: argparse.Namespace) -> int:
     hub = BridgeHub()
     room, ws = resolve_room(room=args.room, workspace=args.workspace)
@@ -365,6 +382,29 @@ def _cmd_wait(args: argparse.Namespace) -> int:
         "messages": messages,
     }
     print(json.dumps(out, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_watch(args: argparse.Namespace) -> int:
+    """Watch a room (optionally one sender/thread/kind) without marking anything read."""
+    hub = BridgeHub()
+    room, ws = resolve_room(room=args.room, workspace=args.workspace)
+    kinds = [k.strip() for k in (args.kinds or "").split(",") if k.strip()] or None
+    timeout = float("inf") if args.timeout <= 0 else float(args.timeout)
+    try:
+        result = watch_messages(
+            hub,
+            room,
+            sender=args.sender,
+            thread_id=args.thread_id,
+            kinds=kinds,
+            after_id=args.after_id,
+            timeout_seconds=timeout,
+            limit=args.limit,
+        )
+    except KeyboardInterrupt:
+        return 130
+    print(json.dumps({"room": room, "workspace": ws, **result}, indent=2, ensure_ascii=False))
     return 0
 
 
@@ -498,6 +538,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_wait.add_argument("--no-mark-read", action="store_true", help="Do not mark delivered messages as read")
     p_wait.add_argument("--force", action="store_true", help="Start even if another wait listener is already active in this room")
     p_wait.set_defaults(func=_cmd_wait)
+
+    p_watch = sub.add_parser(
+        "watch",
+        help="Watch a room for new messages from anyone (does not mark read; prints next_after_id to resume)",
+    )
+    p_watch.add_argument("--room", help="Explicit room ID")
+    p_watch.add_argument("--workspace", help="Workspace directory")
+    p_watch.add_argument("--from", dest="sender", help="Only messages from this member_id, client or name")
+    p_watch.add_argument("--thread-id", help="Only messages in this thread")
+    p_watch.add_argument("--kinds", help="Comma-separated kinds to keep (e.g. reply,review)")
+    p_watch.add_argument(
+        "--after-id", type=int, default=None,
+        help="Resume after this message id (0 = from the start; default: only messages newer than now)",
+    )
+    p_watch.add_argument("--timeout", type=float, default=1800.0, help="Max wait seconds (default: 1800; <=0 waits indefinitely)")
+    p_watch.add_argument("--limit", type=int, default=50, help="Max messages per call (default: 50)")
+    p_watch.set_defaults(func=_cmd_watch)
+
+    p_tasks = sub.add_parser("tasks", help="Show the room's shared task board, or add a task with --add")
+    p_tasks.add_argument("--room", help="Explicit room ID")
+    p_tasks.add_argument("--workspace", help="Workspace directory")
+    p_tasks.add_argument("--status", choices=["open", "claimed", "done"], help="Only this status")
+    p_tasks.add_argument("--ready", action="store_true", help="Only tasks that can be claimed now")
+    p_tasks.add_argument("--add", metavar="TITLE", help="Create a task with this title instead of listing")
+    p_tasks.add_argument("--body", help="Task details (with --add)")
+    p_tasks.add_argument("--deps", nargs="*", default=None, help="IDs of existing tasks it depends on (with --add)")
+    p_tasks.add_argument("--created-by", default="human", help="Creator label (default: human)")
+    p_tasks.set_defaults(func=_cmd_tasks)
 
     p_launch = sub.add_parser("launch", help="Open a visible interactive session for a target agent")
     p_launch.add_argument("target", help="Target agent (claude-code, antigravity, codex)")

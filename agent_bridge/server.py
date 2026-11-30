@@ -22,7 +22,9 @@ from .config import (
     resolve_room,
 )
 from .hub import BridgeHub, MemberIdentity
+from . import tasks
 from .launcher import launch_session
+from .watch import watch_messages
 
 INSTRUCTIONS = """\
 agent-bridge connects live AI coding agents (Antigravity, Claude Code, Codex, etc.)
@@ -76,20 +78,34 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
         name: str | None = None,
         workspace: str | None = None,
         status: str = "active",
+        session_id: str | None = None,
     ) -> str:
         """Join an agent-bridge room, register online presence, and return peers + unread messages.
 
+        The result's `me.handle` (e.g. 'claude-code#2') is this session's own address: peers
+        can send to it to reach exactly this session even when several sessions of the same
+        app share the room.
+
         Args:
             room: Optional room ID. Defaults to a deterministic ID derived from the workspace git root.
-            name: Optional handle in this room (defaults to client name such as 'antigravity' or 'claude-code').
+            name: Optional custom handle in this room (defaults to '<client>#N').
             workspace: Optional workspace directory path used to derive the default room.
             status: Presence status ('active', 'waiting', or 'idle').
+            session_id: Optional host conversation/session ID, to pair this MCP member with
+                the host's hooks when automatic pairing is ambiguous (several sessions open).
         """
         if name and name.strip():
             rt.name = name.strip()
         resolved_room, resolved_ws = resolve_room(room=room, workspace=workspace)
         ident = rt.identity()
-        member = rt.hub.join_room(resolved_room, ident, workspace=resolved_ws, status=status)
+        sid = (session_id or "").strip() or os.environ.get("AGENT_BRIDGE_SESSION_ID", "").strip()
+        member = rt.hub.join_room(
+            resolved_room,
+            ident,
+            workspace=resolved_ws,
+            status=status,
+            session_key=f"{ident.client}:{sid}" if sid else None,
+        )
         peers = rt.hub.list_members(resolved_room, include_offline=False)
         unread = rt.hub.get_inbox(
             resolved_room,
@@ -160,7 +176,8 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
         """Send a message to another agent (or 'all') in the shared room.
 
         Args:
-            to: Target client/member name (e.g. 'claude-code', 'antigravity', 'codex', custom handle, or 'all').
+            to: 'all', a client name ('claude-code', 'antigravity', 'codex'; reaches every session of
+                that app), or one session's handle / member_id from bridge_who (e.g. 'claude-code#2').
             message: Text content of the message.
             room: Optional room ID (defaults to workspace room).
             kind: Message type: 'consult', 'review', 'reply', 'task', 'handoff', or 'note'.
@@ -317,6 +334,46 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
         )
 
     @mcp.tool()
+    def bridge_watch(
+        room: str | None = None,
+        sender: str | None = None,
+        thread_id: str | None = None,
+        kinds: list[str] | None = None,
+        after_id: int | None = None,
+        timeout_seconds: int = 60,
+        limit: int = 50,
+        workspace: str | None = None,
+    ) -> str:
+        """Watch a room for new messages from anyone, without marking them read.
+
+        Unlike bridge_wait (which consumes messages addressed to you), this observes the room:
+        use it to follow a peer or a thread. Pass the returned `next_after_id` as `after_id`
+        on the next call to continue exactly where you stopped.
+
+        Args:
+            room: Optional room ID (defaults to workspace room).
+            sender: Only messages from this member_id, client or name.
+            thread_id: Only messages in this thread.
+            kinds: Only these kinds (e.g. ['reply', 'review']).
+            after_id: Resume cursor. Omit to see only messages newer than now; 0 reads from the start.
+            timeout_seconds: Maximum wait in seconds (0..110). 0 checks once and returns.
+            limit: Maximum messages per call (1..200).
+            workspace: Optional workspace path.
+        """
+        resolved_room, _ = resolve_room(room=room, workspace=workspace)
+        result = watch_messages(
+            rt.hub,
+            resolved_room,
+            sender=sender,
+            thread_id=thread_id,
+            kinds=kinds,
+            after_id=after_id,
+            timeout_seconds=float(max(0, min(int(timeout_seconds), 110))),
+            limit=limit,
+        )
+        return _json({"room": resolved_room, **result})
+
+    @mcp.tool()
     def bridge_history(
         room: str | None = None,
         thread_id: str | None = None,
@@ -371,6 +428,149 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
                     hub=rt.hub,
                 )
             )
+
+    def _task_room(room: str | None, workspace: str | None) -> tuple[str, str, MemberIdentity]:
+        resolved_room, resolved_ws = resolve_room(room=room, workspace=workspace)
+        ident = rt.identity()
+        rt.hub.join_room(resolved_room, ident, workspace=resolved_ws, status="active")
+        # Any task call shows this agent is alive, so its own claims are kept.
+        tasks.heartbeat_member_tasks(rt.hub, resolved_room, owner_member_id=ident.member_id)
+        return resolved_room, resolved_ws, ident
+
+    @mcp.tool()
+    def bridge_tasks(
+        room: str | None = None,
+        status: str | None = None,
+        ready_only: bool = False,
+        workspace: str | None = None,
+    ) -> str:
+        """List the room's shared task board (expired claims are returned to 'open' first).
+
+        Each task has `ready` (open and every dependency done) and `unmet_deps`. Pick a ready
+        task and take it with bridge_claim; there is no coordinator handing out work.
+
+        Args:
+            room: Optional room ID (defaults to workspace room).
+            status: Only this status: 'open', 'claimed' or 'done'.
+            ready_only: Only tasks that can be claimed now.
+            workspace: Optional workspace path.
+        """
+        resolved_room, _, _ = _task_room(room, workspace)
+        items = tasks.list_tasks(rt.hub, resolved_room, status=status, ready_only=ready_only)
+        return _json({"room": resolved_room, "count": len(items), "tasks": items})
+
+    @mcp.tool()
+    def bridge_task_create(
+        title: str,
+        body: str = "",
+        deps: list[str] | None = None,
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """Add a task to the room's board.
+
+        Args:
+            title: Short task title.
+            body: What done looks like, files involved, etc.
+            deps: IDs of existing tasks in this room that must be done first (fixed after creation).
+            room: Optional room ID (defaults to workspace room).
+            workspace: Optional workspace path.
+        """
+        resolved_room, resolved_ws, ident = _task_room(room, workspace)
+        return _json(
+            tasks.create_task(
+                rt.hub, resolved_room, title=title, body=body, deps=deps,
+                created_by=ident.member_id, workspace=resolved_ws,
+            )
+        )
+
+    @mcp.tool()
+    def bridge_claim(
+        task_id: str | None = None,
+        lease_seconds: int = 600,
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """Take a task. Only one agent can hold it; keep the returned `claim_token`.
+
+        The claim lasts `lease_seconds` (max 1800) and is extended automatically while you keep
+        calling bridge_* task tools; call bridge_renew during long work. If it lapses the task
+        goes back to 'open' and your token stops working.
+
+        Args:
+            task_id: Task to take. Omit to take the oldest ready task.
+            lease_seconds: Claim length in seconds (default 600, max 1800).
+            room: Optional room ID (defaults to workspace room).
+            workspace: Optional workspace path.
+        """
+        resolved_room, _, ident = _task_room(room, workspace)
+        return _json(
+            tasks.claim_task(
+                rt.hub, resolved_room, owner_member_id=ident.member_id,
+                owner_name=ident.name, task_id=task_id, lease_seconds=lease_seconds,
+            )
+        )
+
+    @mcp.tool()
+    def bridge_renew(
+        task_id: str,
+        claim_token: str,
+        lease_seconds: int = 600,
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """Extend your claim on a task (needs the claim_token from bridge_claim)."""
+        resolved_room, _, ident = _task_room(room, workspace)
+        return _json(
+            tasks.renew_task(
+                rt.hub, resolved_room, task_id=task_id, claim_token=claim_token,
+                owner_member_id=ident.member_id, lease_seconds=lease_seconds,
+            )
+        )
+
+    @mcp.tool()
+    def bridge_release(
+        task_id: str,
+        claim_token: str,
+        reason: str = "",
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """Give a claimed task back to the board as 'open' (e.g. blocked, or handing it over)."""
+        resolved_room, _, ident = _task_room(room, workspace)
+        return _json(
+            tasks.release_task(
+                rt.hub, resolved_room, task_id=task_id, claim_token=claim_token,
+                owner_member_id=ident.member_id, reason=reason,
+            )
+        )
+
+    @mcp.tool()
+    def bridge_complete(
+        task_id: str,
+        claim_token: str,
+        summary: str = "",
+        files: list[str] | None = None,
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """Mark your claimed task done and post a kind='task' note to the room.
+
+        Args:
+            task_id: The task you claimed.
+            claim_token: Token from bridge_claim (an expired claim cannot be completed).
+            summary: What was done and how it was checked.
+            files: Workspace paths of the result (paths only).
+            room: Optional room ID (defaults to workspace room).
+            workspace: Optional workspace path.
+        """
+        resolved_room, resolved_ws, ident = _task_room(room, workspace)
+        return _json(
+            tasks.complete_task(
+                rt.hub, resolved_room, task_id=task_id, claim_token=claim_token,
+                sender=ident, summary=summary, files=files, workspace=resolved_ws,
+            )
+        )
 
     @mcp.tool()
     def bridge_rooms(limit: int = 20) -> str:
