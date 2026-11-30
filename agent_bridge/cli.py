@@ -19,7 +19,7 @@ from .config import (
     resolve_room,
 )
 from .hooks import run_hook_stdio
-from .hub import BridgeHub, MemberIdentity
+from .hub import BridgeHub, MemberIdentity, normalize_session_ref, waiter_member_id
 from .launcher import launch_session
 from .server import run_server
 from .watch import watch_messages
@@ -355,38 +355,73 @@ def _cmd_wait(args: argparse.Namespace) -> int:
     client = normalize_client(raw_client)
     hub = BridgeHub()
     room, ws = resolve_room(room=args.room, workspace=args.workspace)
-    if not args.force:
-        existing = hub.get_active_waiter(room, client)
-        if existing is not None:
+    session_arg = (getattr(args, "session", None) or "").strip() or None
+    session_key, _ = normalize_session_ref(client, session_arg)
+
+    if getattr(args, "stop", False):
+        if not session_key:
             print(
                 json.dumps(
                     {
-                        "room": room,
-                        "workspace": ws,
-                        "client": client,
-                        "already_running": True,
-                        "pid": existing["pid"],
-                        "count": 0,
-                        "timed_out": False,
-                        "messages": [],
+                        "ok": False,
+                        "error": "--stop requires --session <session_id_or_key>.",
                     },
                     indent=2,
                     ensure_ascii=False,
-                )
+                ),
+                file=sys.stderr,
             )
+            return 2
+        hub.pause_wait_rearm(room, session_key, client=client, reason="user")
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "room": room,
+                    "workspace": ws,
+                    "client": client,
+                    "session_key": session_key,
+                    "paused": True,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    if not args.force:
+        existing = hub.get_active_waiter(room, client, session_key=session_key)
+        if existing is not None:
+            already_out: dict[str, Any] = {
+                "room": room,
+                "workspace": ws,
+                "client": client,
+                "already_running": True,
+                "pid": existing["pid"],
+                "count": 0,
+                "timed_out": False,
+                "rearm": False,
+                "messages": [],
+            }
+            if session_key:
+                already_out["session_key"] = session_key
+            print(json.dumps(already_out, indent=2, ensure_ascii=False))
             return 0
 
     ident = MemberIdentity(
-        member_id=f"{client}:wait",
+        member_id=waiter_member_id(client, session_key),
         client=client,
         name=args.name or client,
     )
     hub.join_room(room, ident, workspace=ws, status="waiting")
+    if session_key:
+        hub.resume_wait_rearm(room, session_key, client=client, enroll=True)
     timeout: float | None = None if args.timeout <= 0 else float(args.timeout)
     try:
         messages = hub.wait_for_messages(
             room,
             identity=ident,
+            session_key=session_key,
             thread_id=args.thread_id,
             timeout_seconds=timeout,
             poll_interval=args.poll_interval,
@@ -398,14 +433,23 @@ def _cmd_wait(args: argparse.Namespace) -> int:
     finally:
         hub.set_status(ident.member_id, "offline")
 
-    out = {
+    timed_out = len(messages) == 0
+    peers = hub.list_online_peers(room, exclude_client=client)
+    online_peers = sorted(
+        {str(p.get("handle") or p.get("name") or p.get("client") or "peer") for p in peers}
+    )
+    out: dict[str, Any] = {
         "room": room,
         "workspace": ws,
         "client": client,
         "count": len(messages),
-        "timed_out": len(messages) == 0,
+        "timed_out": timed_out,
+        "rearm": bool(timed_out and peers),
+        "online_peers": online_peers,
         "messages": messages,
     }
+    if session_key:
+        out["session_key"] = session_key
     print(json.dumps(out, indent=2, ensure_ascii=False))
     return 0
 
@@ -553,6 +597,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_wait = sub.add_parser("wait", help="Block until unread peer messages arrive (no 110s MCP cap)")
     p_wait.add_argument("--client", help="Listener client identity (e.g. antigravity, claude-code; defaults to AGENT_BRIDGE_CLIENT)")
+    p_wait.add_argument("--session", help="Host session ID or session key (binds waiter to this session so direct handle messages wake it and sessions do not collide)")
+    p_wait.add_argument("--stop", action="store_true", help="Record an explicit pause for this session's Stop-hook wait re-arm reminder and exit")
     p_wait.add_argument("--name", help="Optional display handle in the room")
     p_wait.add_argument("--room", help="Explicit room ID")
     p_wait.add_argument("--workspace", help="Workspace directory")

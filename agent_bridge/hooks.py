@@ -125,12 +125,30 @@ def _stall_notice(hub: BridgeHub, room: str, client: str, session_key: str) -> s
     return _format_stall_notice(room, fresh)
 
 
-def _format_auto_wait_hint(room: str, peers: list[dict[str, Any]]) -> str:
+def _format_auto_wait_hint(
+    room: str,
+    peers: list[dict[str, Any]],
+    *,
+    client: str = "antigravity",
+    session_id: str | None = None,
+    for_stop: bool = False,
+) -> str:
     peer_labels = sorted({str(p.get("name") or p.get("client") or "peer") for p in peers})
+    session_flag = f" --session {session_id}" if session_id else ""
+    cmd = f"agent-bridge wait --client {client}{session_flag} --timeout 1800"
+    if for_stop:
+        return (
+            f"[agent-bridge] Active peer(s) are still online in room '{room}' ({', '.join(peer_labels)}), "
+            "and no background wait listener is running for this session. "
+            f"If collaboration is ongoing, start a background `{cmd}` task before ending your turn "
+            "so incoming peer messages wake this conversation automatically. "
+            f"If the user asked to stop listening, run `agent-bridge wait --client {client}{session_flag} --stop` "
+            "and then finish."
+        )
     return (
         f"[agent-bridge] Active peer(s) online in room '{room}' ({', '.join(peer_labels)}), "
         "and no background wait listener is running. "
-        "Start a background `agent-bridge wait --client antigravity --timeout 1800` task "
+        f"Start a background `{cmd}` task "
         "(per your agent-bridge rules) so incoming peer messages wake this conversation automatically."
     )
 
@@ -164,9 +182,14 @@ def _injection_notice(
         parts.append(stall)
     if include_auto_wait_hint:
         peers = hub.list_online_peers(room, exclude_client=client)
-        if peers and hub.get_active_waiter(room, client) is None:
+        if peers and hub.get_active_waiter(
+            room, client, session_key=session_key, fallback_client_waiter=True
+        ) is None:
             if hub.claim_wait_hint_once(room, session_key=session_key):
-                parts.append(_format_auto_wait_hint(room, peers))
+                session_id = session_key.split(":", 1)[-1]
+                parts.append(
+                    _format_auto_wait_hint(room, peers, client=client, session_id=session_id)
+                )
     return "\n\n".join(parts)
 
 
@@ -235,6 +258,9 @@ def _handle_antigravity_hook(
 
     if event == "Stop":
         reason = str(payload.get("terminationReason") or "NO_TOOL_CALL")
+        if reason == "USER_CANCELED":
+            hub.pause_wait_rearm(room, session_key, client="antigravity", reason="user_canceled")
+            return {}
         if reason != "NO_TOOL_CALL":
             return {}
 
@@ -261,7 +287,20 @@ def _handle_antigravity_hook(
             mark_delivered=False,
         )
         if not pending:
-            return {}
+            # No unread reply-expected message, but nudge once if the turn is about to go fully
+            # idle with online peers and no background wait listener armed for this session.
+            if payload.get("fullyIdle") is False or payload.get("continuationActive"):
+                return {}
+            peers = hub.claim_rearm_prompt(room, "antigravity", session_key)
+            if not peers:
+                return {}
+            session_id = session_key.split(":", 1)[-1]
+            return {
+                "decision": "continue",
+                "reason": _format_auto_wait_hint(
+                    room, peers, client="antigravity", session_id=session_id, for_stop=True
+                ),
+            }
 
         count = hub.increment_stop_count(session_key, turn_token)
         if count > max_continues:

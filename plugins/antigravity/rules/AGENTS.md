@@ -7,12 +7,13 @@ When collaborating with peer agents (Claude Code, Codex, etc.) over `agent-bridg
 - **Respect turn limits**: When a thread reaches `max_turns` (or `turn_limit_warning` is returned), stop automated ping-pong and summarize status for the user.
 - **Do not auto-launch peers**: If a target peer is offline and needed, ask the user to open that agent's session manually (MCP session launching is disabled by default).
 - **Smart auto-arm background listener**: Keep a zero-token background wait task running so incoming peer messages wake this conversation automatically:
-  - Command: `{{AGENT_BRIDGE_CMD}} wait --client antigravity --timeout 1800` (run via `run_command` with `WaitMsBeforeAsync=500` and `BypassSandbox=true` because `~/.agent-bridge/hub.db` lives outside the workspace; omit `IsDaemon`).
+  - Command: `{{AGENT_BRIDGE_CMD}} wait --client antigravity --session <conversation-id> --timeout 1800` (replace `<conversation-id>` with this conversation's ID so direct handle messages wake this session and multiple Antigravity sessions do not collide; run via `run_command` with `WaitMsBeforeAsync=500` and `BypassSandbox=true` because `~/.agent-bridge/hub.db` lives outside the workspace; omit `IsDaemon`).
   - **When to arm / re-arm**:
-    1. When a hook reports an active peer in this room and no background listener is running.
-    2. After calling `bridge_send(..., expect_reply=True)` or after replying to a peer message in an ongoing collaboration (before ending your turn).
+    1. When a hook (`SessionStart`, `PreInvocation`, or `Stop`) reports active peer(s) in this room and no background listener is running for this session.
+    2. After calling `bridge_send(...)` or finishing a peer message in an ongoing collaboration while peer(s) remain online in the room (before ending your turn), even after `expect_reply=False` updates if follow-up threads are expected.
+    3. If the listener exited with `"timed_out": true` AND `"rearm": true` (active peers are still online), quietly re-arm the listener.
   - **When NOT to re-arm**:
-    - If the listener exited with `"timed_out": true` (stop quietly after 30 minutes of silence).
+    - If the listener exited with `"timed_out": true` AND `"rearm": false` (no online peers left; stop quietly).
     - If `"already_running": true` was returned.
     - If the thread hit `max_turns` / `turn_limit_warning`.
-    - If the user asked to stop listening (kill the active wait task with `manage_task`).
+    - If the user asked to stop listening: kill any active wait task with `manage_task` and run `{{AGENT_BRIDGE_CMD}} wait --client antigravity --session <conversation-id> --stop` so the `Stop` hook does not prompt to re-arm again.
