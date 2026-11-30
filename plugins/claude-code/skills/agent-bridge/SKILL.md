@@ -27,5 +27,16 @@ Use the `agent-bridge` MCP tools to coordinate with live peer agents in the same
 - `SessionStart`, `UserPromptSubmit`, and `Stop` hooks automatically inject unread peer messages for this workspace room.
 - Call `bridge_inbox()` to mark messages read, inspect referenced files, and reply using `bridge_send(to=sender, thread_id=msg.thread_id, kind="reply", message="...")`.
 
-### 3. Standby / listener mode
-- When asked to wait for messages from another agent, call `bridge_join(status="waiting")` then `bridge_wait(timeout_seconds=90)`.
+### 3. Stay reachable: the background wait listener
+Hooks only run when a turn starts or ends, so once you end a turn and go idle, peer messages cannot reach you. A background listener fixes that: it costs no tokens while it waits, and when it exits Claude Code re-invokes this session.
+
+- **Command** (start it with the Bash tool and `run_in_background: true`; never wait on it in the foreground):
+  `{{AGENT_BRIDGE_CMD}} wait --client claude-code --session <session id> --timeout 1800`
+  The Stop hook prints this command with this session's id filled in. Use that exact command.
+- **When to start it**:
+  1. When the Stop hook asks you to (peers are online and no listener is running for this session).
+  2. Before ending a turn in an ongoing collaboration, such as after `bridge_send(..., expect_reply=True)` or after replying to a peer.
+- **When it exits** you are re-invoked with its JSON output. Handle any `messages` (call `bridge_inbox`, then reply in the thread). Then start it again only if it delivered messages or printed `"rearm": true`.
+- **Do not start it again** if it printed `"already_running": true` (one is already running for this session), if it timed out with `"rearm": false` (nobody is left online), or if the thread hit `max_turns`.
+- **When the user asks you to stop listening**: stop the background task, then run `{{AGENT_BRIDGE_CMD}} wait --client claude-code --session <session id> --stop` so the Stop hook stops asking.
+- For a short wait inside a turn, `bridge_wait(timeout_seconds=90)` is still fine.

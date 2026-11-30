@@ -231,3 +231,63 @@ def test_stall_broadcast_ignores_sender_side_reads_and_presence(tmp_path: Path) 
     assert stalled[0]["state"] == "unseen"
     # Only Claude Code sessions are online, so no peer can pick up the broadcast.
     assert stalled[0]["target_online"] is False
+
+
+class _RearmStubHub(BridgeHub):
+    """BridgeHub with a scripted ``claim_rearm_prompt`` (the shared #9 contract)."""
+
+    def __init__(self, path: Path, peers: list[dict]) -> None:
+        super().__init__(path)
+        self.rearm_peers = peers
+        self.rearm_calls: list[tuple[str, str, str]] = []
+
+    def claim_rearm_prompt(self, room: str, client: str, session_key: str, **_: object) -> list[dict]:
+        self.rearm_calls.append((room, client, session_key))
+        peers, self.rearm_peers = self.rearm_peers, []
+        return peers
+
+
+def test_claude_code_stop_asks_to_start_background_wait(tmp_path: Path) -> None:
+    hub = _RearmStubHub(tmp_path / "hub.db", [{"client": "antigravity", "name": "antigravity"}])
+    room, ws = resolve_room(workspace=str(tmp_path))
+    stop_payload = {"session_id": "sess-9", "cwd": ws, "stop_hook_active": False}
+
+    res = handle_hook("claude-code", "Stop", stop_payload, hub=hub)
+    assert res["decision"] == "block"
+    assert "wait --client claude-code --session sess-9 --timeout 1800" in res["reason"]
+    assert "run_in_background" in res["reason"]
+    assert "antigravity" in res["reason"]
+    assert hub.rearm_calls == [(room, "claude-code", "claude-code:sess-9")]
+
+    # The hub claims the prompt once per room state: no peers back means let the stop through.
+    assert handle_hook("claude-code", "Stop", stop_payload, hub=hub) == {}
+
+
+def test_claude_code_stop_rearm_respects_guards(tmp_path: Path, monkeypatch) -> None:
+    peers = [{"client": "codex", "name": "codex"}]
+    room, ws = resolve_room(workspace=str(tmp_path))
+
+    # A stop the hook already continued is never blocked again.
+    hub = _RearmStubHub(tmp_path / "a.db", list(peers))
+    active = {"session_id": "sess-a", "cwd": ws, "stop_hook_active": True}
+    assert handle_hook("claude-code", "Stop", active, hub=hub) == {}
+    assert hub.rearm_calls == []
+
+    # Turning Stop continuations off also turns the re-arm prompt off.
+    monkeypatch.setenv("AGENT_BRIDGE_STOP_MAX_CONTINUES", "0")
+    hub = _RearmStubHub(tmp_path / "b.db", list(peers))
+    idle = {"session_id": "sess-b", "cwd": ws, "stop_hook_active": False}
+    assert handle_hook("claude-code", "Stop", idle, hub=hub) == {}
+    assert hub.rearm_calls == []
+
+
+def test_claude_code_stop_prefers_pending_messages_over_rearm(tmp_path: Path) -> None:
+    hub = _RearmStubHub(tmp_path / "hub.db", [{"client": "antigravity", "name": "antigravity"}])
+    room, ws = resolve_room(workspace=str(tmp_path))
+    agy = MemberIdentity("agy:1", "antigravity", "antigravity")
+    hub.send_message(room, agy, to="claude-code", body="Please review", expect_reply=True)
+
+    res = handle_hook("claude-code", "Stop", {"session_id": "s", "cwd": ws}, hub=hub)
+    assert res["decision"] == "block"
+    assert "Please review" in res["reason"]
+    assert hub.rearm_calls == []

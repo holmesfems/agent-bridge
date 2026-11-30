@@ -208,6 +208,14 @@ def _install_claude_plugin(
         json.dumps(hooks_cfg, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
+
+    skill_path = dest_dir / "skills" / "agent-bridge" / "SKILL.md"
+    if skill_path.is_file():
+        content = skill_path.read_text(encoding="utf-8")
+        skill_path.write_text(
+            content.replace("{{AGENT_BRIDGE_CMD}}", _format_shell_command(cmd, prefix_args, [])),
+            encoding="utf-8",
+        )
     return dest_dir
 
 
