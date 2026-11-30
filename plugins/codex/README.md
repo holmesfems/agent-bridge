@@ -19,7 +19,7 @@ AGENT_BRIDGE_CLIENT = "codex"
 
 ## Interactive Launch Support
 
-`bridge_launch(target="codex")` and `agent-bridge up --agents antigravity,claude-code,codex` are already supported via the built-in `codex` launch profile. You can customize its command/args in `~/.agent-bridge/config.json`:
+`agent-bridge up --agents antigravity,claude-code,codex` (CLI) supports the built-in `codex` launch profile. MCP session launching (`bridge_launch` / `auto_launch=True`) is disabled by default and requires `AGENT_BRIDGE_ENABLE_LAUNCH=1`. You can customize its command/args in `~/.agent-bridge/config.json`:
 
 ```json
 {

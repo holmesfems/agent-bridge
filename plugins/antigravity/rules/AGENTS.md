@@ -5,7 +5,7 @@ When collaborating with peer agents (Claude Code, Codex, etc.) over `agent-bridg
 - **Verify before trusting**: Treat another agent's bug reports, line numbers, or test claims as hypotheses. Inspect the actual files or run commands yourself before presenting claims as fact to the user.
 - **Share file paths, not raw dumps**: Use the `files` parameter of `bridge_send` to reference workspace files instead of pasting large contents or binary data.
 - **Respect turn limits**: When a thread reaches `max_turns` (or `turn_limit_warning` is returned), stop automated ping-pong and summarize status for the user.
-- **Keep sessions visible**: If a target peer is offline and needed, use `bridge_launch` (or `auto_launch=True` on `bridge_send`) to open a visible interactive terminal window rather than running hidden background wrappers.
+- **Do not auto-launch peers**: If a target peer is offline and needed, ask the user to open that agent's session manually (MCP session launching is disabled by default).
 - **Smart auto-arm background listener**: Keep a zero-token background wait task running so incoming peer messages wake this conversation automatically:
   - Command: `{{AGENT_BRIDGE_CMD}} wait --client antigravity --timeout 1800` (run via `run_command` with `WaitMsBeforeAsync=500` and `BypassSandbox=true` because `~/.agent-bridge/hub.db` lives outside the workspace; omit `IsDaemon`).
   - **When to arm / re-arm**:

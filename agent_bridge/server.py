@@ -18,6 +18,7 @@ from .config import (
     get_client_name,
     get_default_member_name,
     get_env_float,
+    is_launch_enabled,
     resolve_room,
 )
 from .hub import BridgeHub, MemberIdentity
@@ -39,9 +40,8 @@ Rules for collaborating cleanly:
 4. Room matching: Leaving `room` blank derives a deterministic room from the git
    repository root (or workspace path), so peers opened in the same project automatically
    meet in the same room.
-5. Offline peers: Check `bridge_who` first. If a target peer is offline and you need
-   them, either call `bridge_launch(target=...)` or pass `auto_launch=True` to
-   `bridge_send` to open a visible interactive session window for the user.
+5. Offline peers: Check `bridge_who` first. If a target peer is offline, ask the user
+   to open that agent's session manually (MCP session launching is disabled by default).
 """
 
 
@@ -68,6 +68,7 @@ class BridgeRuntime:
 def create_server(hub: BridgeHub | None = None) -> _MCPServer:
     rt = BridgeRuntime(hub=hub)
     mcp = _MCPServer("agent-bridge", instructions=INSTRUCTIONS)
+    launch_enabled = is_launch_enabled()
 
     @mcp.tool()
     def bridge_join(
@@ -168,7 +169,7 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
             expect_reply: Whether a response is expected (enables Stop-hook auto-trigger on the recipient).
             max_turns: Maximum automated back-and-forth turns for a new thread (default 6, max 20).
             wait_seconds: Optional seconds (0..110) to long-poll for a reply in the same thread.
-            auto_launch: If True and target is offline, open a visible interactive CLI session for the target.
+            auto_launch: Opt-in only (requires AGENT_BRIDGE_ENABLE_LAUNCH=1; disabled by default).
             workspace: Optional workspace path.
         """
         resolved_room, resolved_ws = resolve_room(room=room, workspace=workspace)
@@ -208,13 +209,23 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
                 )
 
         if auto_launch and not target_online and msg["to"] != "all":
-            result["launch"] = launch_session(
-                msg["to"],
-                room=resolved_room,
-                workspace=resolved_ws,
-                prompt=f"Message #{msg['id']} from {ident.name}: {message[:300]}",
-                hub=rt.hub,
-            )
+            if launch_enabled:
+                result["launch"] = launch_session(
+                    msg["to"],
+                    room=resolved_room,
+                    workspace=resolved_ws,
+                    prompt=f"Message #{msg['id']} from {ident.name}: {message[:300]}",
+                    hub=rt.hub,
+                )
+            else:
+                result["launch"] = {
+                    "ok": False,
+                    "disabled": True,
+                    "error": (
+                        "Session launching via MCP (bridge_launch / auto_launch) is disabled by default. "
+                        "Ask the user to start the peer session manually, or set AGENT_BRIDGE_ENABLE_LAUNCH=1 to opt in."
+                    ),
+                }
 
         clamped_wait = max(0, min(int(wait_seconds), 110))
         if clamped_wait > 0:
@@ -331,33 +342,35 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
             }
         )
 
-    @mcp.tool()
-    def bridge_launch(
-        target: str,
-        room: str | None = None,
-        workspace: str | None = None,
-        prompt: str | None = None,
-        launcher: str = "auto",
-    ) -> str:
-        """Open a visible interactive session for another agent in the same room.
+    if launch_enabled:
 
-        Args:
-            target: Target agent profile ('claude-code', 'antigravity', 'codex', or custom profile).
-            room: Optional room ID (defaults to workspace room).
-            workspace: Optional workspace path.
-            prompt: Optional extra context included in the peer's initial prompt.
-            launcher: 'auto' (visible terminal window) or 'antigravity-ui' (native Antigravity conversation when available).
-        """
-        return _json(
-            launch_session(
-                target,
-                room=room,
-                workspace=workspace,
-                prompt=prompt,
-                launcher=launcher,
-                hub=rt.hub,
+        @mcp.tool()
+        def bridge_launch(
+            target: str,
+            room: str | None = None,
+            workspace: str | None = None,
+            prompt: str | None = None,
+            launcher: str = "auto",
+        ) -> str:
+            """Open a visible interactive session for another agent in the same room.
+
+            Args:
+                target: Target agent profile ('claude-code', 'antigravity', 'codex', or custom profile).
+                room: Optional room ID (defaults to workspace room).
+                workspace: Optional workspace path.
+                prompt: Optional extra context included in the peer's initial prompt.
+                launcher: 'auto' (visible terminal window) or 'antigravity-ui' (native Antigravity conversation when available).
+            """
+            return _json(
+                launch_session(
+                    target,
+                    room=room,
+                    workspace=workspace,
+                    prompt=prompt,
+                    launcher=launcher,
+                    hub=rt.hub,
+                )
             )
-        )
 
     @mcp.tool()
     def bridge_rooms(limit: int = 20) -> str:
