@@ -291,3 +291,24 @@ def test_claude_code_stop_prefers_pending_messages_over_rearm(tmp_path: Path) ->
     assert res["decision"] == "block"
     assert "Please review" in res["reason"]
     assert hub.rearm_calls == []
+
+
+def test_claude_code_stop_rearm_with_real_hub(tmp_path: Path) -> None:
+    hub = BridgeHub(tmp_path / "hub.db")
+    room, ws = resolve_room(workspace=str(tmp_path))
+    agy = MemberIdentity("antigravity:mcp:1", "antigravity", "antigravity")
+    hub.join_room(room, agy, workspace=ws, status="active")
+    hub.send_message(room, agy, to="all", body="FYI: merged", expect_reply=False)
+    stop_payload = {"session_id": "sess-real", "cwd": ws, "stop_hook_active": False}
+
+    res = handle_hook("claude-code", "Stop", stop_payload, hub=hub)
+    assert res["decision"] == "block"
+    assert "--session sess-real --timeout 1800" in res["reason"]
+
+    # Same room state: prompted already, so the stop goes through.
+    assert handle_hook("claude-code", "Stop", stop_payload, hub=hub) == {}
+
+    # The user asked to stop listening: new activity no longer prompts.
+    hub.pause_wait_rearm(room, "claude-code:sess-real")
+    hub.send_message(room, agy, to="all", body="Another note", expect_reply=False)
+    assert handle_hook("claude-code", "Stop", stop_payload, hub=hub) == {}
