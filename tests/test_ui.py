@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import http.client
 import json
+import socket
 import threading
 import time
 from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -14,7 +16,13 @@ import pytest
 
 from agent_bridge.hub import BridgeHub, MemberIdentity
 from agent_bridge.tasks import claim_task, create_task
-from agent_bridge.ui import BridgeUIServer, UI_HTML, create_ui_server
+from agent_bridge.ui import (
+    DEFAULT_UI_PORT,
+    BridgeUIServer,
+    UI_HTML,
+    _list_tasks_readonly,
+    create_ui_server,
+)
 
 
 @contextmanager
@@ -107,6 +115,8 @@ def test_index_html_security_and_no_cdn_or_innerhtml(tmp_path: Path) -> None:
         assert "document.write" not in html
         assert "http://" not in html
         assert "https://" not in html
+        assert "roomLoadSeq" in html
+        assert "AbortController" in html
 
 
 def test_host_and_origin_security_checks(tmp_path: Path) -> None:
@@ -319,3 +329,118 @@ def test_sse_live_stream_and_last_event_id_resume(tmp_path: Path) -> None:
         # SSE watching must NOT mark messages read for agents
         unread_for_agy = hub.get_inbox(room, client="antigravity", name="antigravity", member_id=agy.member_id)
         assert any(m["body"] == "live message three" for m in unread_for_agy)
+
+
+def test_default_port_and_port_in_use_error(tmp_path: Path) -> None:
+    assert DEFAULT_UI_PORT == 8787
+    hub = BridgeHub(tmp_path / "hub.db")
+
+    occupier = HTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+    busy_port = occupier.server_address[1]
+    try:
+        with pytest.raises(OSError) as exc_info:
+            create_ui_server(
+                hub=hub,
+                host="127.0.0.1",
+                port=busy_port,
+                default_room="busy-room",
+                workspace=str(tmp_path),
+            )
+        msg = str(exc_info.value)
+        assert str(busy_port) in msg
+        assert "already in use" in msg
+        assert "--port" in msg
+    finally:
+        occupier.server_close()
+
+
+def test_ipv6_loopback_bind_and_request(tmp_path: Path) -> None:
+    if not socket.has_ipv6:
+        pytest.skip("IPv6 not supported in this Python build")
+    probe = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    try:
+        probe.bind(("::1", 0))
+    except OSError:
+        pytest.skip("IPv6 loopback ::1 unavailable in this environment")
+    finally:
+        probe.close()
+
+    hub = BridgeHub(tmp_path / "hub.db")
+    server = create_ui_server(
+        hub=hub,
+        host="::1",
+        port=0,
+        default_room="v6-room",
+        workspace=str(tmp_path),
+        sse_poll_seconds=0.1,
+    )
+    assert server.address_family == socket.AF_INET6
+    assert server.base_url.startswith("http://[::1]:")
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    try:
+        conn = http.client.HTTPConnection("::1", server.bound_port, timeout=5.0)
+        try:
+            conn.request("GET", "/api/rooms")
+            resp = conn.getresponse()
+            assert resp.status == 200
+            data = json.loads(resp.read().decode("utf-8"))
+            assert data["default_room"] == "v6-room"
+
+            post_body = json.dumps({"to": "all", "body": "Hello IPv6"}).encode("utf-8")
+            conn.request(
+                "POST",
+                "/api/rooms/v6-room/messages",
+                body=post_body,
+                headers={"Content-Type": "application/json", "Origin": server.base_url},
+            )
+            resp2 = conn.getresponse()
+            assert resp2.status == 201
+            sent = json.loads(resp2.read().decode("utf-8"))
+            assert sent["ok"] is True
+            assert sent["message"]["body"] == "Hello IPv6"
+        finally:
+            conn.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3.0)
+
+
+def test_readonly_task_listing_does_not_mutate_db(tmp_path: Path) -> None:
+    hub = BridgeHub(tmp_path / "hub.db")
+    room = "ro-room"
+
+    # Before tasks table exists, readonly listing returns [] without creating the table
+    assert _list_tasks_readonly(hub, room) == []
+    with hub._connect() as conn:
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tasks'"
+        ).fetchone()
+    assert exists is None
+
+    # Create and claim a task with an already-expired lease
+    t0 = 1_000_000.0
+    tid = create_task(hub, room, title="Expired job", _now=t0)["task"]["id"]
+    claimed = claim_task(
+        hub,
+        room,
+        owner_member_id="claude:mcp:1",
+        owner_name="claude#1",
+        lease_seconds=10,
+        _now=t0,
+    )
+    assert claimed["ok"] is True
+    claimed_version = claimed["task"]["version"]
+
+    # UI view renders the expired task as open/ready, without mutating SQLite
+    view = _list_tasks_readonly(hub, room)
+    assert len(view) == 1
+    assert view[0]["id"] == tid
+    assert view[0]["status"] == "open"
+    assert view[0]["ready"] is True
+
+    with hub._connect() as conn:
+        raw_row = conn.execute("SELECT status, version FROM tasks WHERE id = ?", (tid,)).fetchone()
+    assert raw_row["status"] == "claimed"
+    assert raw_row["version"] == claimed_version

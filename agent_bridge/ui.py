@@ -7,8 +7,11 @@ HTML/CSS/JS frontend with strict textContent rendering and localhost-only access
 
 from __future__ import annotations
 
+import errno
 import json
 import re
+import socket
+import sys
 import threading
 import time
 import urllib.parse
@@ -19,11 +22,10 @@ from typing import Any
 
 from .config import resolve_room
 from .hub import BridgeHub, MemberIdentity
-from .tasks import list_tasks
 from .watch import watch_messages
 
 DEFAULT_UI_HOST = "127.0.0.1"
-DEFAULT_UI_PORT = 8765
+DEFAULT_UI_PORT = 8787
 MAX_POST_BODY_BYTES = 64 * 1024
 ALLOWED_BIND_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 ALLOWED_HOSTNAME_SET = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -105,11 +107,83 @@ def _parse_int(raw: str | None, default: int | None = None) -> int | None:
         return default
 
 
+def _parse_json_str_list(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [str(x) for x in parsed if str(x).strip()]
+
+
+def _list_tasks_readonly(hub: BridgeHub, room: str) -> list[dict[str, Any]]:
+    """Read-only task board view for the UI (no BEGIN IMMEDIATE / write lock)."""
+    now = time.time()
+    with hub._connect() as conn:
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tasks'"
+        ).fetchone()
+        if not exists:
+            return []
+        rows = conn.execute(
+            "SELECT * FROM tasks WHERE room = ? ORDER BY created_at ASC, id ASC",
+            (room,),
+        ).fetchall()
+
+    done_ids = {str(r["id"]) for r in rows if r["status"] == "done"}
+    tasks: list[dict[str, Any]] = []
+    for row in rows:
+        deps = _parse_json_str_list(row["deps_json"])
+        unmet_deps = [d for d in deps if d not in done_ids]
+        status = str(row["status"])
+        lease_until = float(row["lease_until"]) if row["lease_until"] is not None else None
+        owner_member_id = row["owner_member_id"]
+        owner_name = row["owner_name"]
+        # Reflect expired leases in the view without taking a write lock; agents reclaim on claim/list.
+        if status == "claimed" and lease_until is not None and lease_until <= now:
+            status = "open"
+            owner_member_id = None
+            owner_name = None
+            lease_until = None
+        lease_remaining = (
+            round(max(0.0, lease_until - now), 1)
+            if status == "claimed" and lease_until is not None
+            else None
+        )
+        tasks.append(
+            {
+                "id": row["id"],
+                "room": row["room"],
+                "title": row["title"],
+                "body": row["body"],
+                "deps": deps,
+                "unmet_deps": unmet_deps,
+                "ready": status == "open" and len(unmet_deps) == 0,
+                "status": status,
+                "owner_member_id": owner_member_id,
+                "owner_name": owner_name,
+                "lease_until": lease_until,
+                "lease_remaining_seconds": lease_remaining,
+                "version": int(row["version"]),
+                "created_by": row["created_by"],
+                "result_summary": row["result_summary"],
+                "result_files": _parse_json_str_list(row["result_files_json"]),
+                "created_at": float(row["created_at"]),
+                "updated_at": float(row["updated_at"]),
+                "completed_at": float(row["completed_at"]) if row["completed_at"] is not None else None,
+            }
+        )
+    return tasks
+
+
 def _room_state_payload(hub: BridgeHub, room: str, *, limit: int = 100) -> dict[str, Any]:
     clamped_limit = max(1, min(int(limit), 200))
     messages = hub.get_history(room, limit=clamped_limit)
     members = hub.list_members(room, include_offline=True)
-    tasks = list_tasks(hub, room)
+    tasks = _list_tasks_readonly(hub, room)
     next_after_id = messages[-1]["id"] if messages else 0
     return {
         "room": room,
@@ -143,7 +217,8 @@ class BridgeUIServer(ThreadingHTTPServer):
     """Loopback-only threaded HTTP server with coordinated SSE shutdown."""
 
     daemon_threads = True
-    allow_reuse_address = True
+    # On Windows, SO_REUSEADDR allows silently binding over an already-listening port.
+    allow_reuse_address = sys.platform != "win32"
 
     def __init__(
         self,
@@ -161,6 +236,8 @@ class BridgeUIServer(ThreadingHTTPServer):
             raise ValueError(
                 f"agent-bridge UI only binds to loopback (127.0.0.1); refused host {host!r}."
             )
+        if ":" in host.strip():
+            self.address_family = socket.AF_INET6
         self.hub = hub
         self.default_room = default_room
         self.default_workspace = default_workspace
@@ -169,6 +246,21 @@ class BridgeUIServer(ThreadingHTTPServer):
         self.sse_state_interval_seconds = max(0.2, float(sse_state_interval_seconds))
         self.stop_event = threading.Event()
         super().__init__(server_address, BridgeUIRequestHandler)
+
+    def server_bind(self) -> None:
+        if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        try:
+            super().server_bind()
+        except OSError as exc:
+            host, port = self.server_address[:2]
+            in_use_codes = {errno.EADDRINUSE, 10048, 10013}
+            if exc.errno in in_use_codes or getattr(exc, "winerror", None) in (10048, 10013):
+                raise OSError(
+                    errno.EADDRINUSE,
+                    f"Port {port} is already in use on {host}. Choose another port with --port.",
+                ) from exc
+            raise
 
     @property
     def bound_port(self) -> int:
@@ -433,7 +525,7 @@ class BridgeUIRequestHandler(BaseHTTPRequestHandler):
                 state_snap = {
                     "room": room,
                     "members": self.server.hub.list_members(room, include_offline=True),
-                    "tasks": list_tasks(self.server.hub, room),
+                    "tasks": _list_tasks_readonly(self.server.hub, room),
                 }
                 digest = json.dumps(state_snap, ensure_ascii=False, sort_keys=True)
                 if digest != last_state_digest:
@@ -1087,7 +1179,9 @@ UI_HTML = """<!DOCTYPE html>
     nextAfterId: 0,
     threadFilter: "",
     searchQuery: "",
-    eventSource: null
+    eventSource: null,
+    roomLoadSeq: 0,
+    roomAbortController: null
   };
 
   const dom = {
@@ -1403,17 +1497,33 @@ UI_HTML = """<!DOCTYPE html>
     }
   }
 
-  function connectStream(room) {
+  function connectStream(room, seq) {
     closeStream();
+    if (seq !== state.roomLoadSeq) return;
     setLiveStatus("reconnecting", "connecting");
     const url = "/api/rooms/" + encodeURIComponent(room) + "/events?after_id=" + encodeURIComponent(String(state.nextAfterId));
     const es = new EventSource(url);
     state.eventSource = es;
 
-    es.onopen = () => setLiveStatus("live", "live");
-    es.onerror = () => setLiveStatus("reconnecting", "reconnecting");
+    function isStale() {
+      if (seq !== state.roomLoadSeq || state.eventSource !== es) {
+        es.close();
+        return true;
+      }
+      return false;
+    }
+
+    es.onopen = () => {
+      if (isStale()) return;
+      setLiveStatus("live", "live");
+    };
+    es.onerror = () => {
+      if (isStale()) return;
+      setLiveStatus("reconnecting", "reconnecting");
+    };
 
     es.addEventListener("message", (ev) => {
+      if (isStale()) return;
       try {
         const msg = JSON.parse(ev.data);
         if (!state.messageIds.has(msg.id)) {
@@ -1426,6 +1536,7 @@ UI_HTML = """<!DOCTYPE html>
     });
 
     es.addEventListener("state", (ev) => {
+      if (isStale()) return;
       try {
         const snap = JSON.parse(ev.data);
         if (Array.isArray(snap.members)) {
@@ -1442,18 +1553,42 @@ UI_HTML = """<!DOCTYPE html>
 
   async function selectRoom(room) {
     if (!room) return;
+    const seq = ++state.roomLoadSeq;
+    if (state.roomAbortController) {
+      state.roomAbortController.abort();
+      state.roomAbortController = null;
+    }
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    state.roomAbortController = controller;
+
     closeStream();
     state.currentRoom = room;
     state.threadFilter = "";
+    state.messages = [];
+    state.messageIds = new Set();
+    state.members = [];
+    state.tasks = [];
+    state.nextAfterId = 0;
+
     dom.threadFilterBadge.style.display = "none";
+    dom.threadInput.value = "";
+    dom.kindSelect.value = "consult";
+    dom.toSelect.value = "all";
     dom.currentRoomTitle.textContent = "# " + room;
     renderRooms();
+    renderMembers();
+    renderTasks();
+    renderTimeline(true);
+    setLiveStatus("reconnecting", "connecting");
     showError("");
 
     try {
-      const resp = await fetch("/api/rooms/" + encodeURIComponent(room) + "/state?limit=150");
+      const fetchOpts = controller ? { signal: controller.signal } : {};
+      const resp = await fetch("/api/rooms/" + encodeURIComponent(room) + "/state?limit=150", fetchOpts);
+      if (seq !== state.roomLoadSeq) return;
       if (!resp.ok) throw new Error("Failed to load room state (" + resp.status + ")");
       const data = await resp.json();
+      if (seq !== state.roomLoadSeq) return;
       state.messages = Array.isArray(data.messages) ? data.messages : [];
       state.messageIds = new Set(state.messages.map((m) => m.id));
       state.members = Array.isArray(data.members) ? data.members : [];
@@ -1462,8 +1597,10 @@ UI_HTML = """<!DOCTYPE html>
       renderMembers();
       renderTasks();
       renderTimeline(true);
-      connectStream(room);
+      connectStream(room, seq);
     } catch (err) {
+      if (seq !== state.roomLoadSeq) return;
+      if (err && err.name === "AbortError") return;
       setLiveStatus("error", "offline");
       showError(String(err));
     }
