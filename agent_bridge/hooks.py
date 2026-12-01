@@ -492,6 +492,25 @@ def _handle_codex_hook(
     event: str,
     payload: dict[str, Any],
 ) -> dict[str, Any]:
+    if event == "UserPromptSubmit":
+        session_id = payload.get("session_id")
+        if (
+            payload.get("hook_event_name") != event
+            or not isinstance(session_id, str)
+            or not session_id.strip()
+            or payload.get("agent_id") is not None
+        ):
+            return {}
+        notice = record_user_answers(hub, room, "codex", session_key, payload.get("prompt"))
+        if notice:
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": event,
+                    "additionalContext": notice,
+                }
+            }
+        return {}
+
     if event != "Stop" or payload.get("stop_hook_active"):
         return {}
     if get_env_int(
@@ -517,10 +536,11 @@ def _handle_codex_hook(
 
 def run_hook_stdio(client: str, event: str) -> int:
     """Read hook JSON from stdin, evaluate, and write JSON response to stdout."""
-    raw = ""
+    raw: str | bytes = ""
     try:
         if not sys.stdin.isatty():
-            raw = sys.stdin.read()
+            # Hook JSON arrives as UTF-8, even on Windows with a legacy code page.
+            raw = getattr(sys.stdin, "buffer", sys.stdin).read()
     except Exception:
         raw = ""
 
@@ -530,7 +550,7 @@ def run_hook_stdio(client: str, event: str) -> int:
             parsed = json.loads(raw)
             if isinstance(parsed, dict):
                 payload = parsed
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
             payload = {}
 
     try:
