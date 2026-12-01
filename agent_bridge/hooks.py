@@ -15,6 +15,7 @@ from .config import (
     normalize_client,
     resolve_room,
 )
+from . import approvals
 from .hub import BridgeHub, MemberIdentity
 
 
@@ -193,6 +194,51 @@ def _injection_notice(
     return "\n\n".join(parts)
 
 
+def record_user_answers(
+    hub: BridgeHub,
+    room: str,
+    client: str,
+    session_key: str,
+    text: Any,
+    *,
+    source: str = "hook",
+) -> str:
+    """Record "承認 req-N" / "却下 req-N" lines from the user's own text (Issue #13).
+
+    Call this only with text the harness says the user typed. Recorded answers are also
+    announced to the answering request's room. Returns a notice for the model ('' if none).
+    """
+    if not isinstance(text, str) or not text.strip():
+        return ""
+    results = approvals.record_answers_from_hook(hub, client, session_key, text, source=source)
+    if not results:
+        return ""
+    lines = ["[agent-bridge] Approval answers from the user's message:"]
+    hook_ident = MemberIdentity(
+        member_id=f"{client}:hook:{session_key.split(':', 1)[-1]}", client=client, name=client
+    )
+    for res in results:
+        label = "approved" if res["verdict"] == "approve" else "denied"
+        if res["recorded"]:
+            lines.append(f"- {res['id']}: recorded as {label} (scope: {res['scope']})")
+            target_room = res.get("room") or room
+            hub.send_message(
+                target_room,
+                hook_ident,
+                to="all",
+                body=(
+                    f"[approval {label}] {res['id']}: {res['action']}\n"
+                    f"Recorded by the {client} hook from the user's own message. "
+                    f"Scope: {res['scope']}. Check with bridge_get_approval('{res['id']}')."
+                ),
+                kind="note",
+                expect_reply=False,
+            )
+        else:
+            lines.append(f"- {res['id']}: not recorded ({res['reason']})")
+    return "\n".join(lines)
+
+
 def handle_hook(
     client: str,
     event: str,
@@ -338,6 +384,12 @@ def _handle_claude_hook(
 ) -> dict[str, Any]:
     if event in ("SessionStart", "UserPromptSubmit"):
         notice = _injection_notice(hub, room, "claude-code", session_key, event)
+        if event == "UserPromptSubmit":
+            # `prompt` is the text the user submitted, before the model reads it.
+            approval_notice = record_user_answers(
+                hub, room, "claude-code", session_key, payload.get("prompt")
+            )
+            notice = "\n\n".join(n for n in (approval_notice, notice) if n)
         if not notice:
             return {}
         return {
