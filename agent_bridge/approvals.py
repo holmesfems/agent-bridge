@@ -189,8 +189,9 @@ def request_approval(
     requester_client: str = "",
 ) -> dict[str, Any]:
     """Register a request (Q). Returns ``{"ok": True, "approval": {...}}`` with ``id`` "req-N"."""
-    action = str(action or "").strip()
-    scope = str(scope or "").strip()
+    # One line each: agent-written text must not carry a bare "承認 req-N" line anywhere.
+    action = " ".join(str(action or "").split())
+    scope = " ".join(str(scope or "").split())
     if not action or not scope:
         return {"ok": False, "error": "Both action and scope are required."}
     ensure_approvals_schema(hub)

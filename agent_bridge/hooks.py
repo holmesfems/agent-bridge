@@ -55,7 +55,9 @@ def _format_messages_notice(room: str, messages: list[dict[str, Any]], *, for_st
         body = str(msg.get("body", "")).strip()
         if len(body) > 1500:
             body = body[:1500] + "\n... (truncated; call bridge_inbox for full text)"
-        lines.append(f"  {body}")
+        # Quote every line, so peer text never forms a bare line such as "承認 req-12"
+        # (the shape the approval hooks read as the user's answer).
+        lines.append("\n".join(f"  > {line}" for line in body.splitlines()))
 
     if for_stop:
         lines.append(
