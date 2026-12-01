@@ -659,7 +659,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_launch.add_argument("--room", help="Explicit room ID")
     p_launch.add_argument("--workspace", help="Workspace directory")
     p_launch.add_argument("--prompt", help="Optional extra context for the initial prompt")
-    p_launch.add_argument("--launcher", default="auto", choices=["auto", "terminal", "antigravity-ui"])
+    p_launch.add_argument("--launcher", default="auto", choices=["auto", "terminal"])
     p_launch.add_argument("--dry-run", action="store_true", help="Preview launch command without spawning")
     p_launch.add_argument("--force", action="store_true", help="Ignore launch cooldown")
     p_launch.set_defaults(func=_cmd_launch)

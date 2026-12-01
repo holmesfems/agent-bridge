@@ -423,7 +423,7 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
                 room: Optional room ID (defaults to workspace room).
                 workspace: Optional workspace path.
                 prompt: Optional extra context included in the peer's initial prompt.
-                launcher: 'auto' (visible terminal window) or 'antigravity-ui' (native Antigravity conversation when available).
+                launcher: 'auto' or 'terminal' (visible interactive terminal window).
             """
             return _json(
                 launch_session(

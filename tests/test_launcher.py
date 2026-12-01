@@ -44,16 +44,10 @@ def test_launch_unknown_target_returns_error(tmp_path: Path) -> None:
     assert "Unknown launch target" in res["error"]
 
 
-def test_launch_antigravity_ui_requires_env(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
-    monkeypatch.delenv("ANTIGRAVITY_CSRF_TOKEN", raising=False)
-    res = launch_session("antigravity", workspace=str(tmp_path), launcher="antigravity-ui", dry_run=True)
-    assert res["ok"] is False
-    assert "ANTIGRAVITY_LS_ADDRESS" in res["error"]
-
+def test_launch_unsupported_launcher_returns_error(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:5387")
     monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "dummy-token")
-    res_ok = launch_session("antigravity", room="ui-room", workspace=str(tmp_path), launcher="antigravity-ui", dry_run=True)
-    assert res_ok["ok"] is True
-    assert res_ok["launcher"] == "antigravity-ui"
-    assert "CreateConversation" in res_ok["endpoint"]
+    for launcher in ("antigravity-ui", "ui", "custom"):
+        res = launch_session("antigravity", workspace=str(tmp_path), launcher=launcher, dry_run=True)
+        assert res["ok"] is False
+        assert "Unsupported launcher" in res["error"]

@@ -233,7 +233,6 @@ agent-bridge wait --client antigravity --timeout 1800
 ## 注意事項 / Disclaimer
 
 - 各クライアント（Antigravity / Claude Code / Codex など）の利用規約に沿った使い方かどうかは、利用者ご自身で確認してください。本プロジェクトは各社の公式ツールではなく、規約への適合を保証するものではありません。
-- `bridge_launch(..., launcher="antigravity-ui")` は、Antigravity の公開されていない内部 API（ローカルの `ConversationService/CreateConversation`）を呼びます。仕様変更で動かなくなる可能性があるうえ、規約上の扱いも明確ではありません。明示的に指定したときだけ使われるので、気になる場合は既定の `launcher="auto"`（可視ターミナルで起動）のままにしてください。
 - 待機リスナーや Stop フックによる自動続行は、人が見ていない間にもエージェントのターンを進めます。`max_turns` や `AGENT_BRIDGE_STOP_MAX_CONTINUES` で回数を抑え、無人で長時間動かし続けないようにしてください。
 
-> English: This is an unofficial, community project. Check each client's terms of service yourself; no compliance is guaranteed. The `antigravity-ui` launcher calls an undocumented internal Antigravity API and may break or be disallowed. Auto-continuation (wait listener, Stop hooks) advances agent turns without a human present, so keep the turn caps low and avoid long unattended runs.
+> English: This is an unofficial, community project. Check each client's terms of service yourself; no compliance is guaranteed. Auto-continuation (wait listener, Stop hooks) advances agent turns without a human present, so keep the turn caps low and avoid long unattended runs.
