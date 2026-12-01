@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
+import time
 from typing import Any
 
 from .config import (
@@ -276,6 +277,52 @@ def handle_hook(
     return {}
 
 
+def _claim_fresh_antigravity_user_input(
+    hub: BridgeHub,
+    session_key: str,
+    last_input: Any,
+) -> str:
+    """Return ``last_input`` only when it changed since this session's previous hook call.
+
+    Antigravity sends the same ``lastUserInput`` across every ``SessionStart``,
+    ``PreInvocation``, and ``Stop`` hook in a turn (and on background-task wakeups until
+    the user types a new message). Skipping identical repeats prevents per-step
+    ``already recorded`` notice spam and prevents a stale ``lastUserInput`` on a later
+    wakeup from overwriting a newer verdict (e.g. ``却下 req-N``) recorded elsewhere.
+    """
+    if not isinstance(last_input, str) or not last_input.strip():
+        return ""
+    digest = hashlib.sha256(last_input.encode("utf-8")).hexdigest()
+    now = time.time()
+    with hub._connect() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS antigravity_seen_user_inputs (
+                session_key TEXT PRIMARY KEY,
+                input_hash TEXT NOT NULL,
+                updated_at REAL NOT NULL
+            )
+            """
+        )
+        row = conn.execute(
+            "SELECT input_hash FROM antigravity_seen_user_inputs WHERE session_key = ?",
+            (session_key,),
+        ).fetchone()
+        if row is not None and row["input_hash"] == digest:
+            return ""
+        conn.execute(
+            """
+            INSERT INTO antigravity_seen_user_inputs (session_key, input_hash, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(session_key) DO UPDATE SET
+                input_hash = excluded.input_hash,
+                updated_at = excluded.updated_at
+            """,
+            (session_key, digest, now),
+        )
+    return last_input
+
+
 def _handle_antigravity_hook(
     hub: BridgeHub,
     room: str,
@@ -292,6 +339,15 @@ def _handle_antigravity_hook(
             event,
             include_auto_wait_hint=True,
         )
+        fresh_input = _claim_fresh_antigravity_user_input(
+            hub, session_key, payload.get("lastUserInput")
+        )
+        approval_notice = (
+            record_user_answers(hub, room, "antigravity", session_key, fresh_input)
+            if fresh_input
+            else ""
+        )
+        notice = "\n\n".join(n for n in (approval_notice, notice) if n)
         if not notice:
             return {}
         return {
@@ -311,6 +367,14 @@ def _handle_antigravity_hook(
             return {}
         if reason != "NO_TOOL_CALL":
             return {}
+
+        # Fallback: if lastUserInput was empty on SessionStart/PreInvocation and only arrived
+        # at Stop, record it once here (identical inputs already seen above are skipped).
+        fresh_input = _claim_fresh_antigravity_user_input(
+            hub, session_key, payload.get("lastUserInput")
+        )
+        if fresh_input:
+            record_user_answers(hub, room, "antigravity", session_key, fresh_input)
 
         max_continues = get_env_int(
             "AGENT_BRIDGE_STOP_MAX_CONTINUES",

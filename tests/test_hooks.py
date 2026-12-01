@@ -312,3 +312,153 @@ def test_claude_code_stop_rearm_with_real_hub(tmp_path: Path) -> None:
     hub.pause_wait_rearm(room, "claude-code:sess-real")
     hub.send_message(room, agy, to="all", body="Another note", expect_reply=False)
     assert handle_hook("claude-code", "Stop", stop_payload, hub=hub) == {}
+
+
+def test_antigravity_preinvocation_records_approval_once_without_repeat_spam(tmp_path: Path) -> None:
+    from agent_bridge import approvals
+
+    hub = BridgeHub(tmp_path / "hub.db")
+    room, ws = resolve_room(workspace=str(tmp_path))
+    rid = approvals.request_approval(hub, room, "claude:1", "Merge PR #10", "PR #10 merge only")["approval"]["id"]
+
+    payload = {
+        "conversationId": "conv-appr-1",
+        "cwd": ws,
+        "hookEventName": "PreInvocation",
+        "invocationNum": 0,
+        "lastUserInput": f"承認 {rid}",
+    }
+    first = handle_hook("antigravity", "PreInvocation", payload, hub=hub)
+    assert "injectSteps" in first
+    msg = first["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert f"{rid}: recorded as approved" in msg
+
+    got = approvals.get_approval(hub, rid)
+    assert got["state"] == "approved"
+    assert got["answer"]["client"] == "antigravity"
+    assert got["answer"]["session_key"] == "antigravity:conv-appr-1"
+    assert any(f"[approval approved] {rid}" in m["body"] for m in hub.get_history(room, limit=5))
+
+    # Subsequent PreInvocation and Stop steps in the same turn repeat lastUserInput:
+    # must not inject repeated "already recorded" notices.
+    second = handle_hook("antigravity", "PreInvocation", dict(payload, invocationNum=1), hub=hub)
+    assert second == {}
+    stop = handle_hook(
+        "antigravity",
+        "Stop",
+        {
+            "conversationId": "conv-appr-1",
+            "cwd": ws,
+            "terminationReason": "NO_TOOL_CALL",
+            "lastUserInput": f"承認 {rid}",
+            "continuationActive": False,
+        },
+        hub=hub,
+    )
+    assert stop == {}
+
+
+def test_antigravity_stale_last_user_input_does_not_overwrite_newer_verdict(tmp_path: Path) -> None:
+    from agent_bridge import approvals
+
+    hub = BridgeHub(tmp_path / "hub.db")
+    room, ws = resolve_room(workspace=str(tmp_path))
+    rid = approvals.request_approval(hub, room, "codex:1", "Push tag", "v1.0 tag only")["approval"]["id"]
+
+    # Turn 1: user approves in Antigravity.
+    p_approve = {
+        "conversationId": "conv-appr-2",
+        "cwd": ws,
+        "hookEventName": "PreInvocation",
+        "lastUserInput": f"承認 {rid}",
+    }
+    handle_hook("antigravity", "PreInvocation", p_approve, hub=hub)
+    assert approvals.get_approval(hub, rid)["state"] == "approved"
+
+    # User withdraws in Claude Code.
+    approvals.record_answers_from_hook(hub, "claude-code", "claude-code:s1", f"却下 {rid}")
+    assert approvals.get_approval(hub, rid)["state"] == "denied"
+
+    # Background wakeup re-triggers PreInvocation in Antigravity while lastUserInput is still stale:
+    # must NOT overwrite the newer denial.
+    res_stale = handle_hook("antigravity", "PreInvocation", p_approve, hub=hub)
+    assert res_stale == {}
+    assert approvals.get_approval(hub, rid)["state"] == "denied"
+
+    # A genuinely new user input in Antigravity updates the seen hash and records a new verdict.
+    rid2 = approvals.request_approval(hub, room, "codex:1", "Merge", "merge only")["approval"]["id"]
+    p_deny = dict(p_approve, lastUserInput=f"却下 {rid2}")
+    res_new = handle_hook("antigravity", "PreInvocation", p_deny, hub=hub)
+    assert f"{rid2}: recorded as denied" in res_new["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert approvals.get_approval(hub, rid2)["state"] == "denied"
+
+
+def test_antigravity_approval_stop_fallback_and_plain_text_ignored(tmp_path: Path) -> None:
+    from agent_bridge import approvals
+
+    hub = BridgeHub(tmp_path / "hub.db")
+    room, ws = resolve_room(workspace=str(tmp_path))
+    rid = approvals.request_approval(hub, room, "claude:1", "Release", "release only")["approval"]["id"]
+
+    # Plain text without an id records nothing.
+    res_plain = handle_hook(
+        "antigravity",
+        "PreInvocation",
+        {"conversationId": "conv-appr-3", "cwd": ws, "lastUserInput": "はい、OK です"},
+        hub=hub,
+    )
+    assert res_plain == {}
+    assert approvals.get_approval(hub, rid)["state"] == "pending"
+
+    # USER_CANCELED Stop must not record an answer.
+    handle_hook(
+        "antigravity",
+        "Stop",
+        {
+            "conversationId": "conv-appr-4",
+            "cwd": ws,
+            "terminationReason": "USER_CANCELED",
+            "lastUserInput": f"承認 {rid}",
+        },
+        hub=hub,
+    )
+    assert approvals.get_approval(hub, rid)["state"] == "pending"
+
+    # Normal Stop fallback records if PreInvocation saw empty lastUserInput.
+    handle_hook(
+        "antigravity",
+        "PreInvocation",
+        {"conversationId": "conv-appr-5", "cwd": ws, "lastUserInput": ""},
+        hub=hub,
+    )
+    handle_hook(
+        "antigravity",
+        "Stop",
+        {
+            "conversationId": "conv-appr-5",
+            "cwd": ws,
+            "terminationReason": "NO_TOOL_CALL",
+            "lastUserInput": f"承認 {rid}",
+        },
+        hub=hub,
+    )
+    assert approvals.get_approval(hub, rid)["state"] == "approved"
+
+
+def test_antigravity_approval_coexists_with_peer_messages(tmp_path: Path) -> None:
+    from agent_bridge import approvals
+
+    hub = BridgeHub(tmp_path / "hub.db")
+    room, ws = resolve_room(workspace=str(tmp_path))
+    rid = approvals.request_approval(hub, room, "claude:1", "Merge", "merge only")["approval"]["id"]
+    hub.send_message(room, MemberIdentity("claude:1", "claude-code", "claude-code"), to="antigravity", body="Ready?")
+
+    res = handle_hook(
+        "antigravity",
+        "PreInvocation",
+        {"conversationId": "conv-appr-6", "cwd": ws, "lastUserInput": f"承認 {rid}"},
+        hub=hub,
+    )
+    msg = res["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert f"{rid}: recorded as approved" in msg
+    assert "Ready?" in msg
