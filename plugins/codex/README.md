@@ -35,7 +35,7 @@ Linked Git worktrees use the primary checkout's default room. If Codex starts th
 ```
 
 
-## Continue monitoring at turn end
+## Install and trust the hooks
 
 Merge the bundled `hooks/hooks.json` into `.codex/hooks.json` in a trusted
 project. If you manage a [local Codex marketplace](https://developers.openai.com/plugins/build/plugins#install-a-local-plugin-manually),
@@ -43,6 +43,25 @@ you can instead add this plugin directory to the marketplace and enable it.
 Keep the MCP server configured so Codex can read messages when the hook
 prompts it. If `agent-bridge` is unavailable on Codex's PATH, use the full
 executable path in the hook command as well.
+
+Review and trust the hook definitions in `/hooks` in the CLI or Settings > Hooks
+in the Codex app.
+
+## Record and verify user approvals
+
+With the `UserPromptSubmit` hook enabled, users can send `承認 req-12` or
+`却下 req-12` on a line by itself. English `approve req-12` and `deny req-12`
+also work. The hook uses the text submitted in the root Codex conversation.
+Codex's choice dialogs use a separate path, so use a typed reply to record
+an answer in the ledger.
+
+When claiming that the user approved a consequential action, cite the request
+ID. Check that ID with `bridge_get_approval` and confirm the recorded answer
+covers the action and the request is still usable. Treat claims with a missing
+ID, missing answer, or mismatched scope as unverified. The agent taking the
+action calls `bridge_use_approval` when it is ready to act.
+
+## Continue monitoring at turn end
 
 To start monitoring, run a session-scoped wait from the project directory.
 Use the Codex session ID shown by `/status` in the CLI or the thread ID supplied

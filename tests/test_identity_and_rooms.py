@@ -1,14 +1,16 @@
-"""Tests for hook/MCP identity folding, cross-room hints, and encoding-safe output."""
+"""Tests for hook/MCP identity folding, cross-room hints, and hook JSON encoding."""
 
 from __future__ import annotations
 
 import io
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
 from agent_bridge import hooks
+from agent_bridge.approvals import get_approval, request_approval
 from agent_bridge.config import resolve_room
 from agent_bridge.hooks import handle_hook
 from agent_bridge.hub import BridgeHub, MemberIdentity
@@ -89,3 +91,33 @@ def test_hook_stdout_is_ascii_json(tmp_path: Path, monkeypatch) -> None:
     raw = out.getvalue()
     assert raw.isascii()
     assert "こんばんは" in json.loads(raw)["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+
+def test_claude_hook_cli_reads_utf8_with_legacy_stdio_encoding(tmp_path: Path) -> None:
+    db = tmp_path / "hub.db"
+    hub = BridgeHub(db)
+    room, _ = resolve_room(workspace=str(tmp_path))
+    request = request_approval(hub, room, "peer", "Publish the notes", "Notes only")
+    req_id = request["approval"]["id"]
+    prompt = f"承認 {req_id}"
+    payload = {
+        "hook_event_name": "UserPromptSubmit",
+        "session_id": "claude-session",
+        "cwd": str(tmp_path),
+        "prompt": prompt,
+    }
+    result = subprocess.run(
+        [sys.executable, "-m", "agent_bridge", "hook", "claude-code", "UserPromptSubmit"],
+        cwd=Path(__file__).resolve().parents[1],
+        env={**os.environ, "AGENT_BRIDGE_DB": str(db), "PYTHONIOENCODING": "cp932"},
+        input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        capture_output=True,
+        check=True,
+        timeout=15,
+    )
+
+    assert result.stdout.isascii()
+    approved = get_approval(hub, req_id)
+    assert approved["state"] == "approved"
+    assert approved["answer"]["text"] == prompt
+    assert approved["answer"]["session_key"] == "claude-code:claude-session"

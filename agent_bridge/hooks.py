@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
+import time
 from typing import Any
 
 from .config import (
@@ -15,6 +16,7 @@ from .config import (
     normalize_client,
     resolve_room,
 )
+from . import approvals
 from .hub import BridgeHub, MemberIdentity
 
 
@@ -53,7 +55,9 @@ def _format_messages_notice(room: str, messages: list[dict[str, Any]], *, for_st
         body = str(msg.get("body", "")).strip()
         if len(body) > 1500:
             body = body[:1500] + "\n... (truncated; call bridge_inbox for full text)"
-        lines.append(f"  {body}")
+        # Quote every line, so peer text never forms a bare line such as "承認 req-12"
+        # (the shape the approval hooks read as the user's answer).
+        lines.append("\n".join(f"  > {line}" for line in body.splitlines()))
 
     if for_stop:
         lines.append(
@@ -193,6 +197,51 @@ def _injection_notice(
     return "\n\n".join(parts)
 
 
+def record_user_answers(
+    hub: BridgeHub,
+    room: str,
+    client: str,
+    session_key: str,
+    text: Any,
+    *,
+    source: str = "hook",
+) -> str:
+    """Record "承認 req-N" / "却下 req-N" lines from the user's own text (Issue #13).
+
+    Call this only with text the harness says the user typed. Recorded answers are also
+    announced to the answering request's room. Returns a notice for the model ('' if none).
+    """
+    if not isinstance(text, str) or not text.strip():
+        return ""
+    results = approvals.record_answers_from_hook(hub, client, session_key, text, source=source)
+    if not results:
+        return ""
+    lines = ["[agent-bridge] Approval answers from the user's message:"]
+    hook_ident = MemberIdentity(
+        member_id=f"{client}:hook:{session_key.split(':', 1)[-1]}", client=client, name=client
+    )
+    for res in results:
+        label = "approved" if res["verdict"] == "approve" else "denied"
+        if res["recorded"]:
+            lines.append(f"- {res['id']}: recorded as {label} (scope: {res['scope']})")
+            target_room = res.get("room") or room
+            hub.send_message(
+                target_room,
+                hook_ident,
+                to="all",
+                body=(
+                    f"[approval {label}] {res['id']}: {res['action']}\n"
+                    f"Recorded by the {client} hook from the user's own message. "
+                    f"Scope: {res['scope']}. Check with bridge_get_approval('{res['id']}')."
+                ),
+                kind="note",
+                expect_reply=False,
+            )
+        else:
+            lines.append(f"- {res['id']}: not recorded ({res['reason']})")
+    return "\n".join(lines)
+
+
 def handle_hook(
     client: str,
     event: str,
@@ -230,6 +279,52 @@ def handle_hook(
     return {}
 
 
+def _claim_fresh_antigravity_user_input(
+    hub: BridgeHub,
+    session_key: str,
+    last_input: Any,
+) -> str:
+    """Return ``last_input`` only when it changed since this session's previous hook call.
+
+    Antigravity sends the same ``lastUserInput`` across every ``SessionStart``,
+    ``PreInvocation``, and ``Stop`` hook in a turn (and on background-task wakeups until
+    the user types a new message). Skipping identical repeats prevents per-step
+    ``already recorded`` notice spam and prevents a stale ``lastUserInput`` on a later
+    wakeup from overwriting a newer verdict (e.g. ``却下 req-N``) recorded elsewhere.
+    """
+    if not isinstance(last_input, str) or not last_input.strip():
+        return ""
+    digest = hashlib.sha256(last_input.encode("utf-8")).hexdigest()
+    now = time.time()
+    with hub._connect() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS antigravity_seen_user_inputs (
+                session_key TEXT PRIMARY KEY,
+                input_hash TEXT NOT NULL,
+                updated_at REAL NOT NULL
+            )
+            """
+        )
+        row = conn.execute(
+            "SELECT input_hash FROM antigravity_seen_user_inputs WHERE session_key = ?",
+            (session_key,),
+        ).fetchone()
+        if row is not None and row["input_hash"] == digest:
+            return ""
+        conn.execute(
+            """
+            INSERT INTO antigravity_seen_user_inputs (session_key, input_hash, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(session_key) DO UPDATE SET
+                input_hash = excluded.input_hash,
+                updated_at = excluded.updated_at
+            """,
+            (session_key, digest, now),
+        )
+    return last_input
+
+
 def _handle_antigravity_hook(
     hub: BridgeHub,
     room: str,
@@ -246,6 +341,15 @@ def _handle_antigravity_hook(
             event,
             include_auto_wait_hint=True,
         )
+        fresh_input = _claim_fresh_antigravity_user_input(
+            hub, session_key, payload.get("lastUserInput")
+        )
+        approval_notice = (
+            record_user_answers(hub, room, "antigravity", session_key, fresh_input)
+            if fresh_input
+            else ""
+        )
+        notice = "\n\n".join(n for n in (approval_notice, notice) if n)
         if not notice:
             return {}
         return {
@@ -265,6 +369,14 @@ def _handle_antigravity_hook(
             return {}
         if reason != "NO_TOOL_CALL":
             return {}
+
+        # Fallback: if lastUserInput was empty on SessionStart/PreInvocation and only arrived
+        # at Stop, record it once here (identical inputs already seen above are skipped).
+        fresh_input = _claim_fresh_antigravity_user_input(
+            hub, session_key, payload.get("lastUserInput")
+        )
+        if fresh_input:
+            record_user_answers(hub, room, "antigravity", session_key, fresh_input)
 
         max_continues = get_env_int(
             "AGENT_BRIDGE_STOP_MAX_CONTINUES",
@@ -338,6 +450,12 @@ def _handle_claude_hook(
 ) -> dict[str, Any]:
     if event in ("SessionStart", "UserPromptSubmit"):
         notice = _injection_notice(hub, room, "claude-code", session_key, event)
+        if event == "UserPromptSubmit":
+            # `prompt` is the text the user submitted, before the model reads it.
+            approval_notice = record_user_answers(
+                hub, room, "claude-code", session_key, payload.get("prompt")
+            )
+            notice = "\n\n".join(n for n in (approval_notice, notice) if n)
         if not notice:
             return {}
         return {
@@ -440,6 +558,25 @@ def _handle_codex_hook(
     event: str,
     payload: dict[str, Any],
 ) -> dict[str, Any]:
+    if event == "UserPromptSubmit":
+        session_id = payload.get("session_id")
+        if (
+            payload.get("hook_event_name") != event
+            or not isinstance(session_id, str)
+            or not session_id.strip()
+            or payload.get("agent_id") is not None
+        ):
+            return {}
+        notice = record_user_answers(hub, room, "codex", session_key, payload.get("prompt"))
+        if notice:
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": event,
+                    "additionalContext": notice,
+                }
+            }
+        return {}
+
     if event != "Stop" or payload.get("stop_hook_active"):
         return {}
     if get_env_int(
@@ -465,10 +602,11 @@ def _handle_codex_hook(
 
 def run_hook_stdio(client: str, event: str) -> int:
     """Read hook JSON from stdin, evaluate, and write JSON response to stdout."""
-    raw = ""
+    raw: str | bytes = ""
     try:
         if not sys.stdin.isatty():
-            raw = sys.stdin.read()
+            # Hook JSON arrives as UTF-8, even on Windows with a legacy code page.
+            raw = getattr(sys.stdin, "buffer", sys.stdin).read()
     except Exception:
         raw = ""
 
@@ -478,7 +616,7 @@ def run_hook_stdio(client: str, event: str) -> int:
             parsed = json.loads(raw)
             if isinstance(parsed, dict):
                 payload = parsed
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
             payload = {}
 
     try:

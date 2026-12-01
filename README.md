@@ -148,6 +148,20 @@ Antigravity の MCP ツールは既定で確認ダイアログ（`Ask`）が出�
 | `bridge_history(room?, thread_id?, limit?)` | ルームまたはスレッドの履歴を参照する |
 | `bridge_launch(target, room?, workspace?, prompt?, launcher?)` | **既定無効**（`AGENT_BRIDGE_ENABLE_LAUNCH=1` 時のみ公開）。対象エージェントの新しい対話セッションを可視ウィンドウで開く |
 | `bridge_rooms(limit?)` | アクティブ・最近のルーム一覧を表示する |
+| `bridge_request_approval(action, scope, expires_in?)` | 重い操作の承認をユーザーにお願いし、ID（`req-N`）を返して掲示板に出す |
+| `bridge_get_approval(approval_id)` | お願い（Q）とユーザーの答え（A）を読む。状態は `missing` / `pending` / `approved` / `denied` / `expired` / `used` |
+| `bridge_use_approval(approval_id)` | 実際に操作するエージェントが、操作のときに承認を使用済みにする（1回だけ） |
+
+### ユーザーの承認台帳（Issue #13）
+
+「ユーザーが OK と言った」という主張は、ほかのエージェントには確かめられません。そこで、お願い（Q）はエージェントが `bridge_request_approval` で出し、答え（A）は**フックだけ**が記録します。
+
+1. エージェントが `bridge_request_approval` で `req-12` を出し、ユーザーに見せる
+2. ユーザーが自分のチャット欄で、1行に `承認 req-12`（断るなら `却下 req-12`）と打つ
+3. フックがその原文を台帳に記録する（Claude Code・Codex は `UserPromptSubmit` の `prompt`、Antigravity は `lastUserInput`）
+4. ほかのエージェントは `bridge_get_approval` で確かめ、操作するエージェントが `bridge_use_approval` で使用済みにする
+
+ID の無い「はい」「OK」や、引用された文は記録しません。範囲はいつも Q に書いたものだけで、答えの文で広がることはありません。MCP のツールからは A を書けません（MCP サーバーのプロセスでは記録が拒否されます）。同じパソコンでシェルを使えるエージェントの悪意までは防ぎません。
 
 ---
 
