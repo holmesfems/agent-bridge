@@ -3,13 +3,10 @@
 from __future__ import annotations
 
 import json
-import os
 import shlex
 import shutil
 import subprocess
 import sys
-import urllib.error
-import urllib.request
 from typing import Any
 
 from .config import (
@@ -36,78 +33,6 @@ def _build_default_prompt(target: str, room: str, initial_note: str | None = Non
     if initial_note and initial_note.strip():
         return f"{base}\n\nContext: {initial_note.strip()}"
     return base
-
-
-def _launch_antigravity_ui(
-    *,
-    room: str,
-    prompt: str,
-    title: str | None = None,
-    model: str | None = None,
-    dry_run: bool = False,
-) -> dict[str, Any]:
-    address = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
-    csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
-    if not address or not csrf:
-        return {
-            "ok": False,
-            "launcher": "antigravity-ui",
-            "error": (
-                "ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN are not available in this process. "
-                "Use launcher='terminal' instead to open an interactive Antigravity CLI window."
-            ),
-        }
-
-    body: dict[str, Any] = {
-        "title": title or f"agent-bridge: {room}",
-        "tags": ["agent-bridge", f"room:{room}"],
-        "prompt": [{"text": prompt}],
-    }
-    project_id = os.environ.get("ANTIGRAVITY_PROJECT_ID", "").strip()
-    if project_id:
-        body["projectId"] = project_id
-    if model:
-        body["model"] = model
-
-    url = f"http://{address}/product.v1.ConversationService/CreateConversation"
-    if dry_run:
-        return {
-            "ok": True,
-            "dry_run": True,
-            "launcher": "antigravity-ui",
-            "target": "antigravity",
-            "room": room,
-            "endpoint": url,
-        }
-
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(body).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Connect-Protocol-Version": "1",
-            "x-antigravity-csrf-token": csrf,
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-        conv = payload.get("conversation", {})
-        return {
-            "ok": True,
-            "launcher": "antigravity-ui",
-            "target": "antigravity",
-            "room": room,
-            "conversation_id": conv.get("id"),
-            "title": body["title"],
-        }
-    except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
-        return {
-            "ok": False,
-            "launcher": "antigravity-ui",
-            "error": f"Failed to call ConversationService/CreateConversation: {exc}",
-        }
 
 
 def _build_terminal_command(
@@ -197,31 +122,17 @@ def launch_session(
             ),
         }
 
-    # Optional native Antigravity UI launcher when explicitly requested or available
-    use_agy_ui = (
-        norm_target == "antigravity"
-        and launcher in ("antigravity-ui", "ui")
-    )
-    if use_agy_ui:
-        if hub and respect_cooldown and not dry_run:
-            cooldown = get_env_float("AGENT_BRIDGE_LAUNCH_COOLDOWN", DEFAULT_LAUNCH_COOLDOWN_SECONDS)
-            allowed, remaining = hub.check_and_record_launch(
-                resolved_room,
-                norm_target,
-                "antigravity-ui",
-                f"CreateConversation(room={resolved_room})",
-                cooldown_seconds=cooldown,
-            )
-            if not allowed:
-                return {
-                    "ok": False,
-                    "cooldown_active": True,
-                    "retry_after_seconds": remaining,
-                    "target": norm_target,
-                    "room": resolved_room,
-                    "error": f"Launch cooldown active for {norm_target} in room '{resolved_room}' ({remaining}s remaining).",
-                }
-        return _launch_antigravity_ui(room=resolved_room, prompt=full_prompt, dry_run=dry_run)
+    norm_launcher = (launcher or "auto").strip().lower()
+    if norm_launcher not in ("auto", "terminal"):
+        return {
+            "ok": False,
+            "target": norm_target,
+            "room": resolved_room,
+            "error": (
+                f"Unsupported launcher '{launcher}'. "
+                "Supported launchers: auto, terminal."
+            ),
+        }
 
     profile = profiles[norm_target]
     raw_cmd = str(profile["command"])
