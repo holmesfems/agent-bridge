@@ -453,12 +453,14 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
     ) -> str:
         """List the room's shared task board (expired claims are returned to 'open' first).
 
-        Each task has `ready` (open and every dependency done) and `unmet_deps`. Pick a ready
-        task and take it with bridge_claim; there is no coordinator handing out work.
+        Each task has `ready` (open and every dependency done), `unmet_deps`, and `stopped_deps`
+        (dependencies that ended in a non-'done' terminal state). Pick a ready task and take it
+        with bridge_claim; there is no coordinator handing out work.
 
         Args:
             room: Optional room ID (defaults to workspace room).
-            status: Only this status: 'open', 'claimed' or 'done'.
+            status: Optional status filter: 'open', 'claimed', 'waiting_user',
+                'waiting_approval', 'done', 'failed', 'canceled', 'rejected', or 'escalated'.
             ready_only: Only tasks that can be claimed now.
             workspace: Optional workspace path.
         """
@@ -523,15 +525,17 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
         task_id: str,
         claim_token: str,
         lease_seconds: int = 600,
+        generation: int | None = None,
         room: str | None = None,
         workspace: str | None = None,
     ) -> str:
-        """Extend your claim on a task (needs the claim_token from bridge_claim)."""
+        """Extend your claim on a task (needs the claim_token and optional generation from bridge_claim)."""
         resolved_room, _, ident = _task_room(room, workspace)
         return _json(
             tasks.renew_task(
                 rt.hub, resolved_room, task_id=task_id, claim_token=claim_token,
-                owner_member_id=ident.member_id, lease_seconds=lease_seconds,
+                owner_member_id=ident.member_id, generation=generation,
+                lease_seconds=lease_seconds,
             )
         )
 
@@ -540,6 +544,7 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
         task_id: str,
         claim_token: str,
         reason: str = "",
+        generation: int | None = None,
         room: str | None = None,
         workspace: str | None = None,
     ) -> str:
@@ -548,7 +553,7 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
         return _json(
             tasks.release_task(
                 rt.hub, resolved_room, task_id=task_id, claim_token=claim_token,
-                owner_member_id=ident.member_id, reason=reason,
+                owner_member_id=ident.member_id, generation=generation, reason=reason,
             )
         )
 
@@ -558,6 +563,7 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
         claim_token: str,
         summary: str = "",
         files: list[str] | None = None,
+        generation: int | None = None,
         room: str | None = None,
         workspace: str | None = None,
     ) -> str:
@@ -568,6 +574,7 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
             claim_token: Token from bridge_claim (an expired claim cannot be completed).
             summary: What was done and how it was checked.
             files: Workspace paths of the result (paths only).
+            generation: Optional per-task fencing generation returned by bridge_claim.
             room: Optional room ID (defaults to workspace room).
             workspace: Optional workspace path.
         """
@@ -575,7 +582,111 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
         return _json(
             tasks.complete_task(
                 rt.hub, resolved_room, task_id=task_id, claim_token=claim_token,
-                sender=ident, summary=summary, files=files, workspace=resolved_ws,
+                sender=ident, generation=generation, summary=summary, files=files,
+                workspace=resolved_ws,
+            )
+        )
+
+    @mcp.tool()
+    def bridge_task_wait(
+        task_id: str,
+        claim_token: str,
+        status: str = "waiting_user",
+        approval_id: str | None = None,
+        reason: str = "",
+        generation: int | None = None,
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """Pause your claimed task in 'waiting_user' or 'waiting_approval' and invalidate its claim.
+
+        Paused tasks are not reclaimed back to 'open' while waiting. For 'waiting_approval',
+        pass the linked approval `req-N` (read-only check via the #13 ledger; if already denied,
+        the task ends immediately as 'rejected').
+
+        Args:
+            task_id: The claimed task to pause.
+            claim_token: Active claim token from bridge_claim.
+            status: 'waiting_user' (default) or 'waiting_approval'.
+            approval_id: Required when status='waiting_approval' (e.g. 'req-12').
+            reason: Why the task is paused and what input/approval is needed.
+            generation: Optional per-task generation from bridge_claim.
+            room: Optional room ID (defaults to workspace room).
+            workspace: Optional workspace path.
+        """
+        resolved_room, resolved_ws, ident = _task_room(room, workspace)
+        return _json(
+            tasks.wait_task(
+                rt.hub, resolved_room, task_id=task_id, claim_token=claim_token,
+                status=status, owner_member_id=ident.member_id, generation=generation,
+                approval_id=approval_id, reason=reason, sender=ident, workspace=resolved_ws,
+            )
+        )
+
+    @mcp.tool()
+    def bridge_task_resume(
+        task_id: str,
+        claim: bool = True,
+        lease_seconds: int = 600,
+        reason: str = "",
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """Resume a paused task ('waiting_user' or 'waiting_approval').
+
+        If 'waiting_approval' is linked to a denied req-N, the task becomes 'rejected' and
+        cannot be resumed. When `claim=True` (default), acquires a fresh claim with a new
+        `claim_token` and incremented `generation`. When `claim=False`, reopens to 'open'.
+
+        Args:
+            task_id: The paused task to resume or reopen.
+            claim: If True (default), immediately claim with a fresh lease; if False, reopen as 'open'.
+            lease_seconds: Claim length in seconds when claim=True (default 600, max 1800).
+            reason: Optional note explaining why it is being resumed or reopened.
+            room: Optional room ID (defaults to workspace room).
+            workspace: Optional workspace path.
+        """
+        resolved_room, _, ident = _task_room(room, workspace)
+        return _json(
+            tasks.resume_task(
+                rt.hub, resolved_room, task_id=task_id,
+                owner_member_id=ident.member_id if claim else None,
+                owner_name=ident.name if claim else "",
+                claim=claim, lease_seconds=lease_seconds, reason=reason,
+            )
+        )
+
+    @mcp.tool()
+    def bridge_task_end(
+        task_id: str,
+        status: str,
+        reason: str = "",
+        claim_token: str | None = None,
+        generation: int | None = None,
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """End a task in a non-'done' terminal state ('failed', 'canceled', 'rejected', or 'escalated').
+
+        Ending a 'claimed' task requires its active `claim_token` (and optional `generation`).
+        Tasks in 'open', 'waiting_user', or 'waiting_approval' can be ended without a token.
+        Downstream tasks depending on this task will stay non-ready and list it in `stopped_deps`.
+
+        Args:
+            task_id: Task to terminate.
+            status: One of 'failed', 'canceled', 'rejected', or 'escalated'.
+            reason: Short summary of why the task ended (e.g. escalation options or failure cause).
+            claim_token: Required when the task is currently 'claimed'.
+            generation: Optional per-task generation check.
+            room: Optional room ID (defaults to workspace room).
+            workspace: Optional workspace path.
+        """
+        resolved_room, resolved_ws, ident = _task_room(room, workspace)
+        return _json(
+            tasks.end_task(
+                rt.hub, resolved_room, task_id=task_id, status=status, reason=reason,
+                claim_token=claim_token, owner_member_id=ident.member_id,
+                generation=generation, sender=ident, workspace=resolved_ws,
             )
         )
 
