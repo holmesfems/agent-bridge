@@ -27,9 +27,19 @@ CREATE TABLE IF NOT EXISTS guard_notices (
 """
 
 
-def jeopardy_threshold() -> float:
-    """Seconds of lease left at which the owner is warned (<= 0 turns the warning off)."""
-    return get_env_float("AGENT_BRIDGE_LEASE_JEOPARDY_SECONDS", DEFAULT_LEASE_JEOPARDY_SECONDS)
+def jeopardy_threshold(lease_seconds: float | None) -> float:
+    """Seconds of lease left at which the owner is warned (<= 0 means never).
+
+    A third of the lease's own length when the task records it (Chubby-style "jeopardy").
+    AGENT_BRIDGE_LEASE_JEOPARDY_SECONDS, when set, replaces that with a fixed value (0 turns
+    the warning off). Leases with no recorded length fall back to the default.
+    """
+    override = get_env_float("AGENT_BRIDGE_LEASE_JEOPARDY_SECONDS", -1.0)
+    if override >= 0:
+        return override
+    if lease_seconds and lease_seconds > 0:
+        return float(lease_seconds) / 3.0
+    return DEFAULT_LEASE_JEOPARDY_SECONDS
 
 
 def leases_in_jeopardy(
@@ -45,35 +55,42 @@ def leases_in_jeopardy(
     and the token no longer works, so there is nothing left to renew.
     """
     owners = [m for m in member_ids if m]
-    threshold = jeopardy_threshold()
-    if not owners or threshold <= 0:
+    if not owners:
         return []
     ensure_tasks_schema(hub)
     now = time.time() if _now is None else float(_now)
     placeholders = ",".join("?" for _ in owners)
     sql = (
-        "SELECT id, room, title, owner_member_id, lease_until FROM tasks "
+        "SELECT id, room, title, owner_member_id, lease_until, lease_seconds FROM tasks "
         f"WHERE status = 'claimed' AND owner_member_id IN ({placeholders}) "
-        "AND lease_until IS NOT NULL AND lease_until > ? AND lease_until <= ?"
+        "AND lease_until IS NOT NULL AND lease_until > ?"
     )
-    params: list[Any] = [*owners, now, now + threshold]
+    params: list[Any] = [*owners, now]
     if room is not None:
         sql += " AND room = ?"
         params.append(room)
     sql += " ORDER BY lease_until ASC"
     with hub._connect() as conn:
         rows = conn.execute(sql, params).fetchall()
-    return [
-        {
-            "task_id": r["id"],
-            "room": r["room"],
-            "title": r["title"],
-            "owner_member_id": r["owner_member_id"],
-            "lease_until": float(r["lease_until"]),
-            "remaining_seconds": round(float(r["lease_until"]) - now, 1),
-        }
-        for r in rows
-    ]
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        lease_seconds = float(r["lease_seconds"]) if r["lease_seconds"] is not None else None
+        threshold = jeopardy_threshold(lease_seconds)
+        remaining = float(r["lease_until"]) - now
+        if threshold <= 0 or remaining > threshold:
+            continue
+        out.append(
+            {
+                "task_id": r["id"],
+                "room": r["room"],
+                "title": r["title"],
+                "owner_member_id": r["owner_member_id"],
+                "lease_until": float(r["lease_until"]),
+                "lease_seconds": lease_seconds,
+                "remaining_seconds": round(remaining, 1),
+            }
+        )
+    return out
 
 
 def session_member_ids(hub: BridgeHub, session_key: str) -> list[str]:

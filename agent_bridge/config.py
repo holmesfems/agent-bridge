@@ -51,8 +51,8 @@ DEFAULT_STALL_LOOKBACK_SECONDS = 6 * 3600.0
 # the window gets a notice, since new threads sidestep max_turns. Notice only, never a refusal.
 DEFAULT_THREAD_RATE_LIMIT = 5
 DEFAULT_THREAD_RATE_WINDOW_SECONDS = 600.0
-# A held task lease with this little time left is reported to its owner ("jeopardy").
-# A third of the default task lease (600 s); the tasks table does not store each lease's length.
+# A held task lease is reported to its owner ("jeopardy") once a third of it is left. This
+# value is only for leases whose length is not recorded: a third of the default 600 s lease.
 DEFAULT_LEASE_JEOPARDY_SECONDS = 200.0
 
 

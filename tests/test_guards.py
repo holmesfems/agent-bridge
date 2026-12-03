@@ -96,33 +96,57 @@ def test_thread_rate_limit_can_be_turned_off(tmp_path: Path, monkeypatch) -> Non
 # --- lease jeopardy --------------------------------------------------------------------
 
 
-def _claimed(hub: BridgeHub, room: str, owner: MemberIdentity, lease: float) -> dict:
+def _claimed(
+    hub: BridgeHub, room: str, owner: MemberIdentity, lease: float, *, left: float | None = 20
+) -> dict:
+    """Claim a new task; with ``left``, move its lease end to ``left`` seconds from now."""
     task = create_task(hub, room, title="Write docs")["task"]
     res = claim_task(hub, room, owner_member_id=owner.member_id, task_id=task["id"], lease_seconds=lease)
     assert res["ok"] is True
+    if left is not None:
+        _set_left(hub, task["id"], left)
     return res
+
+
+def _set_left(hub: BridgeHub, task_id: str, left: float) -> None:
+    with hub._connect() as conn:
+        conn.execute("UPDATE tasks SET lease_until = ? WHERE id = ?", (time.time() + left, task_id))
 
 
 def test_jeopardy_reports_only_low_leases_of_the_owner(tmp_path: Path) -> None:
     hub = BridgeHub(tmp_path / "hub.db")
-    now = time.time()
-    low = _claimed(hub, "r", CLAUDE, lease=100)  # under the 200 s default threshold
-    _claimed(hub, "r", CLAUDE, lease=1800)  # plenty left
-    _claimed(hub, "r", CODEX, lease=100)  # someone else's task
+    low = _claimed(hub, "r", CLAUDE, lease=600, left=150)  # under a third of 600 s
+    _claimed(hub, "r", CLAUDE, lease=600, left=250)  # over a third: not yet
+    _claimed(hub, "r", CODEX, lease=600, left=10)  # someone else's task
 
-    items = guards.leases_in_jeopardy(hub, [CLAUDE.member_id], _now=now)
+    items = guards.leases_in_jeopardy(hub, [CLAUDE.member_id])
     assert [i["task_id"] for i in items] == [low["task"]["id"]]
-    assert 0 < items[0]["remaining_seconds"] <= 100
-    assert guards.leases_in_jeopardy(hub, ["nobody:mcp:x"], _now=now) == []
+    assert 0 < items[0]["remaining_seconds"] <= 150
+    assert items[0]["lease_seconds"] == 600
+    assert guards.leases_in_jeopardy(hub, ["nobody:mcp:x"]) == []
 
 
-def test_jeopardy_skips_expired_leases_and_respects_threshold(tmp_path: Path, monkeypatch) -> None:
+def test_jeopardy_threshold_is_a_third_of_the_lease(tmp_path: Path) -> None:
+    hub = BridgeHub(tmp_path / "hub.db")
+    short = _claimed(hub, "r", CLAUDE, lease=60, left=25)  # a third of 60 s is 20 s
+    assert guards.leases_in_jeopardy(hub, [CLAUDE.member_id]) == []
+    _set_left(hub, short["task"]["id"], 15)
+    assert [i["task_id"] for i in guards.leases_in_jeopardy(hub, [CLAUDE.member_id])] == [
+        short["task"]["id"]
+    ]
+
+
+def test_jeopardy_skips_expired_leases_and_respects_override(tmp_path: Path, monkeypatch) -> None:
     hub = BridgeHub(tmp_path / "hub.db")
     res = _claimed(hub, "r", CLAUDE, lease=100)
-    later = res["lease_until"] + 1
-    assert guards.leases_in_jeopardy(hub, [CLAUDE.member_id], _now=later) == []
+    _set_left(hub, res["task"]["id"], -1)
+    assert guards.leases_in_jeopardy(hub, [CLAUDE.member_id]) == []
 
-    monkeypatch.setenv("AGENT_BRIDGE_LEASE_JEOPARDY_SECONDS", "0")
+    _set_left(hub, res["task"]["id"], 50)  # over a third of 100 s
+    assert guards.leases_in_jeopardy(hub, [CLAUDE.member_id]) == []
+    monkeypatch.setenv("AGENT_BRIDGE_LEASE_JEOPARDY_SECONDS", "60")  # fixed value wins
+    assert len(guards.leases_in_jeopardy(hub, [CLAUDE.member_id])) == 1
+    monkeypatch.setenv("AGENT_BRIDGE_LEASE_JEOPARDY_SECONDS", "0")  # turned off
     assert guards.leases_in_jeopardy(hub, [CLAUDE.member_id]) == []
 
 
@@ -141,6 +165,7 @@ def test_jeopardy_notice_once_per_lease_end(tmp_path: Path) -> None:
     renew_task(
         hub, "r", task_id=res["task"]["id"], claim_token=res["claim_token"], lease_seconds=150
     )
+    _set_left(hub, res["task"]["id"], 30)
     assert res["task"]["id"] in guards.session_jeopardy_notice(hub, "claude-code:sess-1")
 
 
