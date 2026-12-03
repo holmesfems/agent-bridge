@@ -201,7 +201,7 @@ ID の無い「はい」「OK」や、引用された文は記録しません。
 
 1. 参加時に `bridge_join(skills=["Python", "SQLite"])` で得意分野を登録します。ほかのメンバーは `bridge_who()` の各メンバーの `skills` で確認できます。同じルームで再参加するときは省略で保持、`skills=[]` で消去します。
 2. 調整役が必要になったら `bridge_lead` でルームのリーダーを引き受けます。`bridge_leader` で現在のリーダーと任期番号（`term`）を確認できます。交代すると番号が進みます。
-3. リーダーとして担当を変える指示には取得した `term` を添えます。hub は更新時に指示者・任期番号・リース期限を照合します。期限切れや交代で指示が断られたら、現在のリーダーが状況を確認して判断します。
+3. 担当を指定する場合は、たとえば `bridge_direct(action="assign", term=term, task_id=task_id, member="codex#1")` で予約し、指定された人が `bridge_claim` します。hub は更新時に指示者・任期番号・リース期限を照合します。期限切れや交代で指示が断られたら、現在のリーダーが状況を確認して判断します。
 4. たとえば SQLite の移行作業なら、募集者が `bridge_cfp(task_id=..., desired_skills=["SQLite"], criteria="既存 DB の移行方法を説明してください")` で提案を募ります。希望分野は募集通知と `bridge_bids` の両方に表示されます。登録分野が一致しない人も `bridge_bid` で経験や進め方を示せます。募集者が `bridge_award` で担当を決め、選ばれた人は `bridge_bids` の `my_claim` を使って作業を進めます。
 
 ### ファイルのロック（Issue #4）
