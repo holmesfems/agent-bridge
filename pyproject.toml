@@ -13,6 +13,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
+    "pytest-timeout>=2.3",
 ]
 
 [project.scripts]
@@ -27,3 +28,4 @@ include = ["agent_bridge*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+timeout = 30
