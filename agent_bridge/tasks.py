@@ -1183,6 +1183,14 @@ def end_task(
                 "error": f"Task '{task_id}' is already in terminal state '{row['status']}'.",
             }
 
+        if row["status"] not in {"claimed", "open", *WAITING_STATUSES}:
+            return {
+                "ok": False,
+                "conflict": True,
+                "status": row["status"],
+                "error": f"Task '{task_id}' cannot be ended while its status is '{row['status']}'.",
+            }
+
         if row["status"] == "claimed":
             err = _validate_claim_row(
                 row,

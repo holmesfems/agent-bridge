@@ -863,3 +863,21 @@ def test_end_task_without_a_claim_requires_creator_or_public_reason(tmp_path: Pa
     assert ended["message"]["from_member_id"] == peer.member_id
     assert ended["message"]["to"] == "all"
     assert "Decision is required" in ended["message"]["body"]
+
+
+
+def test_end_task_rejects_work_in_another_workflow(tmp_path: Path) -> None:
+    hub = BridgeHub(tmp_path / "hub.db")
+    room = "room-bidding"
+    creator = _ident("codex", "creator")
+    task_id = create_task(hub, room, title="Bidding work", created_by=creator.member_id)["task"]["id"]
+    # The bid workflow adds this status in a separate integration branch.
+    with hub._connect() as conn:
+        conn.execute("UPDATE tasks SET status = 'bidding' WHERE id = ?", (task_id,))
+
+    result = end_task(hub, room, task_id=task_id, status="canceled", reason="Withdraw", sender=creator)
+    assert not result["ok"]
+    assert result["conflict"]
+    assert result["status"] == "bidding"
+    assert list_tasks(hub, room)[0]["status"] == "bidding"
+    assert hub.get_history(room) == []
