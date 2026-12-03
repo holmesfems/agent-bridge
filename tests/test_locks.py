@@ -191,3 +191,67 @@ def test_hook_entry_does_not_import_the_mcp_server() -> None:
     code = "import sys, agent_bridge.cli; print('agent_bridge.server' in sys.modules)"
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
     assert out.stdout.strip() == "False"
+
+
+# --- Antigravity and Codex pre-edit checks -------------------------------------------
+
+
+def test_antigravity_pretool_denies_peer_lock_and_never_allows(tmp_path: Path) -> None:
+    hub = BridgeHub(tmp_path / "hub.db")
+    room, ws = resolve_room(workspace=str(tmp_path))
+    assert locks.lock_paths(hub, room, CODEX, ["src/a.py"], workspace=ws)["ok"] is True
+    target = str(Path(ws) / "src" / "a.py")
+
+    def call(name: str, path_arg: str) -> dict:
+        payload = {
+            "conversationId": "agy-1",
+            "cwd": ws,
+            "hookEventName": "PreToolUse",
+            "toolCall": {"id": "t1", "name": name, "args": {"Path": path_arg}},
+        }
+        return handle_hook("antigravity", "PreToolUse", payload, hub=hub)
+
+    out = call("edit_file", target)
+    assert out["decision"] == "deny" and "src/a.py" in out["reason"]
+    # Args can arrive JSON-encoded, quotes included.
+    assert call("write_file", json.dumps(target))["decision"] == "deny"
+    # Passing returns nothing: answering "allow" would skip Antigravity's own permission prompt.
+    assert call("edit_file", str(Path(ws) / "src" / "b.py")) == {}
+    assert call("read_file", target) == {}
+
+
+def test_codex_pretool_reads_files_from_apply_patch(tmp_path: Path) -> None:
+    hub = BridgeHub(tmp_path / "hub.db")
+    room, ws = resolve_room(workspace=str(tmp_path))
+    assert locks.lock_paths(hub, room, CLAUDE, ["docs/x.md"], workspace=ws)["ok"] is True
+    patch = (
+        "*** Begin Patch\n"
+        "*** Update File: src/free.py\n@@\n-a\n+b\n"
+        "*** Add File: docs/x.md\n+hello\n"
+        "*** End Patch\n"
+    )
+    payload = {"session_id": "cx", "cwd": ws, "tool_name": "apply_patch", "tool_input": {"command": patch}}
+    out = handle_hook("codex", "PreToolUse", payload, hub=hub)
+    spec = out["hookSpecificOutput"]
+    assert spec["permissionDecision"] == "deny"
+    assert "docs/x.md" in spec["permissionDecisionReason"]
+    assert "src/free.py" not in spec["permissionDecisionReason"]
+
+    free = dict(payload, tool_input={"command": "*** Begin Patch\n*** Delete File: src/free.py\n*** End Patch\n"})
+    assert handle_hook("codex", "PreToolUse", free, hub=hub) == {}
+    moved = dict(payload, tool_input={"command": "*** Update File: a.py\n*** Move to: docs/x.md\n"})
+    assert handle_hook("codex", "PreToolUse", moved, hub=hub)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_shipped_hook_configs_register_pretool(tmp_path: Path) -> None:
+    from agent_bridge.cli import _install_antigravity_plugin
+
+    root = _find_repo_plugins_dir()
+    codex = json.loads((root / "codex" / "hooks" / "hooks.json").read_text(encoding="utf-8"))
+    assert codex["hooks"]["PreToolUse"][0]["matcher"] == "^apply_patch$"
+    agy = json.loads((root / "antigravity" / "hooks.json").read_text(encoding="utf-8"))
+    assert agy["agent-bridge-auto-trigger"]["PreToolUse"][0]["matcher"] == "edit_file|write_file"
+    dest = _install_antigravity_plugin(root, tmp_path / "agy", "agent-bridge", [])
+    installed = json.loads((dest / "hooks.json").read_text(encoding="utf-8"))
+    entry = installed["agent-bridge-auto-trigger"]["PreToolUse"][0]
+    assert "PreToolUse" in entry["hooks"][0]["command"]

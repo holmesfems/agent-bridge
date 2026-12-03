@@ -105,6 +105,21 @@ def _install_antigravity_plugin(
                     "timeout": 10,
                 }
             ],
+            "PreToolUse": [
+                {
+                    # Checks bridge_lock locks before a file edit (Issue #4 Phase 2b).
+                    "matcher": "edit_file|write_file",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": _format_shell_command(
+                                cmd, prefix_args, ["hook", "antigravity", "PreToolUse"]
+                            ),
+                            "timeout": 10,
+                        }
+                    ],
+                }
+            ],
             "Stop": [
                 {
                     "type": "command",
