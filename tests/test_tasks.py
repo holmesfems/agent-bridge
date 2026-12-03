@@ -833,3 +833,51 @@ def test_server_mcp_task_state_tools(tmp_path: Path, monkeypatch) -> None:
     listed = json.loads(tools["bridge_tasks"](room=room, status="escalated"))
     assert listed["count"] == 1
     assert listed["tasks"][0]["id"] == tid
+
+
+
+def test_end_task_without_a_claim_requires_creator_or_public_reason(tmp_path: Path) -> None:
+    hub = BridgeHub(tmp_path / "hub.db")
+    room = "room-end-authority"
+    creator = _ident("codex", "creator")
+    peer = _ident("claude-code", "peer")
+
+    opened = create_task(hub, room, title="Open work", created_by=creator.member_id)["task"]["id"]
+    paused = create_task(hub, room, title="Paused work", created_by=creator.member_id)["task"]["id"]
+    claimed = claim_task(hub, room, task_id=paused, owner_member_id=peer.member_id)
+    assert wait_task(
+        hub, room, task_id=paused, claim_token=claimed["claim_token"],
+        owner_member_id=peer.member_id,
+    )["ok"]
+
+    for task_id in (opened, paused):
+        denied = end_task(hub, room, task_id=task_id, status="canceled", reason="    ", sender=peer)
+        assert denied["forbidden"]
+        assert not denied["ok"]
+        assert end_task(hub, room, task_id=task_id, status="canceled", reason="No sender")["forbidden"]
+
+    assert end_task(hub, room, task_id=opened, status="canceled", sender=creator)["ok"]
+    ended = end_task(hub, room, task_id=paused, status="escalated", reason="Decision is required", sender=peer)
+    assert ended["ok"]
+    assert ended["task"]["status_reason"] == "Decision is required"
+    assert ended["message"]["from_member_id"] == peer.member_id
+    assert ended["message"]["to"] == "all"
+    assert "Decision is required" in ended["message"]["body"]
+
+
+
+def test_end_task_rejects_work_in_another_workflow(tmp_path: Path) -> None:
+    hub = BridgeHub(tmp_path / "hub.db")
+    room = "room-bidding"
+    creator = _ident("codex", "creator")
+    task_id = create_task(hub, room, title="Bidding work", created_by=creator.member_id)["task"]["id"]
+    # The bid workflow adds this status in a separate integration branch.
+    with hub._connect() as conn:
+        conn.execute("UPDATE tasks SET status = 'bidding' WHERE id = ?", (task_id,))
+
+    result = end_task(hub, room, task_id=task_id, status="canceled", reason="Withdraw", sender=creator)
+    assert not result["ok"]
+    assert result["conflict"]
+    assert result["status"] == "bidding"
+    assert list_tasks(hub, room)[0]["status"] == "bidding"
+    assert hub.get_history(room) == []

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sys
 import time
 from typing import Any
@@ -16,7 +17,7 @@ from .config import (
     normalize_client,
     resolve_room,
 )
-from . import approvals, guards
+from . import approvals, guards, locks
 from .hub import BridgeHub, MemberIdentity
 
 
@@ -256,6 +257,10 @@ def handle_hook(
     norm_client = normalize_client(client)
     bridge_hub = hub or BridgeHub()
 
+    if event == "PreToolUse":
+        # Runs before every edit, so it stays read-only and skips presence updates.
+        return _handle_pre_tool_use(bridge_hub, norm_client, payload)
+
     workspace = _extract_workspace(payload)
     room, resolved_ws = resolve_room(workspace=workspace)
     session_id = _extract_session_id(norm_client, payload)
@@ -280,6 +285,103 @@ def handle_hook(
     if norm_client == "codex":
         return _handle_codex_hook(bridge_hub, room, session_key, event, payload)
     return {}
+
+
+# Tools whose input names a file the agent is about to write.
+_WRITE_TOOL_PATH_KEYS = {
+    "Edit": "file_path",
+    "Write": "file_path",
+    "MultiEdit": "file_path",
+    "NotebookEdit": "notebook_path",
+}
+# Antigravity's file tools (names seen in its transcripts; both carry the target in "Path").
+_ANTIGRAVITY_WRITE_TOOLS = {"edit_file", "write_file"}
+# Lines of a Codex apply_patch body that name a file the patch writes.
+_PATCH_FILE_RE = re.compile(r"^\*\*\* (?:Update File|Add File|Delete File|Move to): (.+?)\s*$", re.M)
+
+
+def _unquote_arg(value: Any) -> str:
+    """Antigravity may pass string args JSON-encoded (with their quotes); undo that."""
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if len(text) >= 2 and text[0] == text[-1] == '"':
+        try:
+            decoded = json.loads(text)
+        except ValueError:
+            return text
+        return decoded if isinstance(decoded, str) else text
+    return text
+
+
+def _pre_tool_write_paths(client: str, payload: dict[str, Any]) -> list[str]:
+    """Files the pending tool call will write, per harness ([] when it writes none)."""
+    if client == "antigravity":
+        call = payload.get("toolCall")
+        if not isinstance(call, dict) or call.get("name") not in _ANTIGRAVITY_WRITE_TOOLS:
+            return []
+        args = call.get("args")
+        path = _unquote_arg(args.get("Path")) if isinstance(args, dict) else ""
+        return [path] if path else []
+
+    tool = str(payload.get("tool_name") or "")
+    tool_input = payload.get("tool_input")
+    if not isinstance(tool_input, dict):
+        return []
+    if client == "codex" and tool == "apply_patch":
+        body = tool_input.get("command")
+        if isinstance(body, list):
+            body = "\n".join(str(part) for part in body)
+        if not isinstance(body, str):
+            return []
+        return [m.strip() for m in _PATCH_FILE_RE.findall(body) if m.strip()]
+    key = _WRITE_TOOL_PATH_KEYS.get(tool)
+    path = tool_input.get(key) if key else None
+    return [path.strip()] if isinstance(path, str) and path.strip() else []
+
+
+def _handle_pre_tool_use(hub: BridgeHub, client: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Deny an edit to a file another member has locked with bridge_lock (Issue #4 Phase 2b).
+
+    This is a helper, not a guarantee: the writer can still be paused between this check
+    and the write while the lock changes hands, and some harness paths may write files
+    without this event. It never answers "allow", so the harness's own permission prompts
+    stay in force; passing means returning nothing.
+    """
+    paths = _pre_tool_write_paths(client, payload)
+    if not paths:
+        return {}
+    workspace = _extract_workspace(payload)
+    room, resolved_ws = resolve_room(workspace=workspace)
+    session_key = f"{client}:{_extract_session_id(client, payload)}"
+    own = guards.session_member_ids(hub, session_key)
+    blockers = []
+    for path in paths:
+        blocker = locks.blocking_lock(
+            hub, room, path, workspace=resolved_ws, own_member_ids=own, client=client
+        )
+        if blocker is not None:
+            blockers.append(blocker)
+    if not blockers:
+        return {}
+    lines = [
+        f"{b['path']} is locked by {b.get('owner_name') or b['owner_member_id']} "
+        f"({b['owner_member_id']}) for about {int(b['remaining_seconds'])} more seconds"
+        for b in blockers
+    ]
+    reason = (
+        "[agent-bridge] " + "; ".join(lines) + " (bridge_lock). Do not edit it now: work on "
+        "other files, ask the holder with bridge_send, or wait until bridge_locks no longer lists it."
+    )
+    if client == "antigravity":
+        return {"decision": "deny", "reason": reason}
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }
+    }
 
 
 def _claim_fresh_antigravity_user_input(

@@ -20,6 +20,18 @@
         "command": "agent-bridge hook antigravity Stop",
         "timeout": 10
       }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agent-bridge hook antigravity PreToolUse",
+            "timeout": 10
+          }
+        ]
+      }
     ]
   }
 }

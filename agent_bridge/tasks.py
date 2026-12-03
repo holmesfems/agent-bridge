@@ -26,7 +26,7 @@ MIN_LEASE_SECONDS = 0.05
 WAITING_STATUSES: tuple[str, ...] = ("waiting_user", "waiting_approval")
 NON_DONE_TERMINAL_STATUSES: tuple[str, ...] = ("failed", "canceled", "rejected", "escalated")
 TERMINAL_STATUSES: tuple[str, ...] = ("done", *NON_DONE_TERMINAL_STATUSES)
-ALL_STATUSES: tuple[str, ...] = ("open", "claimed", *WAITING_STATUSES, *TERMINAL_STATUSES)
+ALL_STATUSES: tuple[str, ...] = ("open", "bidding", "claimed", *WAITING_STATUSES, *TERMINAL_STATUSES)
 
 TASKS_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -382,6 +382,9 @@ def list_tasks(
     status_filter = status.strip().lower() if status and status.strip() else None
 
     _sync_denied_approvals(hub, room, now=now)
+    from .bids import sync_expired_cfps
+
+    sync_expired_cfps(hub, room, now=now)
 
     with _immediate_tx(hub) as conn:
         _reclaim_expired_in_tx(conn, room, now)
@@ -420,6 +423,9 @@ def claim_task(
     target_id = task_id.strip() if task_id and task_id.strip() else None
 
     _sync_denied_approvals(hub, room, now=now)
+    from .bids import sync_expired_cfps
+
+    sync_expired_cfps(hub, room, now=now)
 
     with _immediate_tx(hub) as conn:
         reclaimed = _reclaim_expired_in_tx(conn, room, now)
@@ -1138,9 +1144,9 @@ def end_task(
     """Terminate a task in ``failed``, ``canceled``, ``rejected``, or ``escalated``.
 
     Ending a ``claimed`` task requires its valid ``claim_token`` (and ``generation`` if given).
-    Tasks in ``open``, ``waiting_user``, or ``waiting_approval`` have no active claim and can
-    be ended directly. Downstream tasks depending on this task will not become ``ready`` and
-    will list this task under ``stopped_deps``.
+    The creator can end an open or paused task directly. Any other caller must have a room
+    identity and provide a reason, which is stored and announced to the room.
+    Downstream tasks will remain blocked and list this task under ``stopped_deps``.
     """
     target_status = (status or "").strip().lower()
     if target_status not in NON_DONE_TERMINAL_STATUSES:
@@ -1155,7 +1161,7 @@ def end_task(
     ensure_tasks_schema(hub)
     now = time.time() if _now is None else float(_now)
     clean_reason = reason.strip() if reason else ""
-    check_owner = owner_member_id or (sender.member_id if sender is not None else None)
+    actor_id = sender.member_id if sender is not None else owner_member_id
 
     with _immediate_tx(hub) as conn:
         _reclaim_expired_in_tx(conn, room, now)
@@ -1177,13 +1183,21 @@ def end_task(
                 "error": f"Task '{task_id}' is already in terminal state '{row['status']}'.",
             }
 
+        if row["status"] not in {"claimed", "open", *WAITING_STATUSES}:
+            return {
+                "ok": False,
+                "conflict": True,
+                "status": row["status"],
+                "error": f"Task '{task_id}' cannot be ended while its status is '{row['status']}'.",
+            }
+
         if row["status"] == "claimed":
             err = _validate_claim_row(
                 row,
                 room=room,
                 task_id=task_id,
                 claim_token=claim_token or "",
-                owner_member_id=check_owner,
+                owner_member_id=actor_id,
                 generation=generation,
             )
             if err is not None:
@@ -1220,6 +1234,16 @@ def end_task(
                 ),
             )
         else:
+            is_creator = bool(actor_id) and actor_id == row["created_by"]
+            if not is_creator and (sender is None or not sender.member_id or not clean_reason):
+                return {
+                    "ok": False,
+                    "forbidden": True,
+                    "error": (
+                        "Only the creator may end an open or paused task without a reason. "
+                        "Other members must provide a reason that will be posted to the room."
+                    ),
+                }
             if generation is not None and int(row["generation"]) != int(generation):
                 return {
                     "ok": False,
