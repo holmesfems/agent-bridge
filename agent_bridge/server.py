@@ -22,7 +22,7 @@ from .config import (
     resolve_room,
 )
 from .hub import BridgeHub, MemberIdentity
-from . import approvals, tasks
+from . import approvals, guards, tasks
 from .launcher import launch_session
 from .watch import watch_messages
 
@@ -166,6 +166,14 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
             }
         )
 
+    def _with_lease_warnings(result: dict, ident: MemberIdentity) -> dict:
+        """Add the caller's task leases that are about to run out (Issue #4 jeopardy)."""
+        warnings = guards.leases_in_jeopardy(rt.hub, [ident.member_id])
+        if warnings:
+            result["lease_warnings"] = warnings
+            result["lease_warning"] = guards.format_jeopardy_notice(warnings)
+        return result
+
     @mcp.tool()
     def bridge_send(
         to: str,
@@ -264,7 +272,7 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
             result["replies"] = replies
             result["timed_out"] = len(replies) == 0
 
-        return _json(result)
+        return _json(_with_lease_warnings(result, ident))
 
     @mcp.tool()
     def bridge_inbox(
@@ -296,11 +304,14 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
             mark_read=mark_read,
         )
         return _json(
-            {
-                "room": resolved_room,
-                "count": len(messages),
-                "messages": messages,
-            }
+            _with_lease_warnings(
+                {
+                    "room": resolved_room,
+                    "count": len(messages),
+                    "messages": messages,
+                },
+                ident,
+            )
         )
 
     @mcp.tool()
@@ -332,12 +343,15 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
             mark_read=mark_read,
         )
         return _json(
-            {
-                "room": resolved_room,
-                "count": len(messages),
-                "timed_out": len(messages) == 0,
-                "messages": messages,
-            }
+            _with_lease_warnings(
+                {
+                    "room": resolved_room,
+                    "count": len(messages),
+                    "timed_out": len(messages) == 0,
+                    "messages": messages,
+                },
+                ident,
+            )
         )
 
     @mcp.tool()

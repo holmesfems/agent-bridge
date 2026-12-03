@@ -16,7 +16,7 @@ from .config import (
     normalize_client,
     resolve_room,
 )
-from . import approvals
+from . import approvals, guards
 from .hub import BridgeHub, MemberIdentity
 
 
@@ -184,6 +184,9 @@ def _injection_notice(
     stall = _stall_notice(hub, room, client, session_key)
     if stall:
         parts.append(stall)
+    jeopardy = guards.session_jeopardy_notice(hub, session_key)
+    if jeopardy:
+        parts.append(jeopardy)
     if include_auto_wait_hint:
         peers = hub.list_online_peers(room, exclude_client=client)
         if peers and hub.get_active_waiter(
@@ -485,6 +488,10 @@ def _handle_claude_hook(
             mark_delivered=False,
         )
         if not pending:
+            # Warned once per lease end, so this cannot keep the turn going.
+            jeopardy = guards.session_jeopardy_notice(hub, session_key)
+            if jeopardy:
+                return {"decision": "block", "reason": jeopardy}
             return _claude_rearm_block(hub, room, session_key)
 
         # Use the newest pending message ID as part of the turn token to avoid unbounded blocks
@@ -505,6 +512,9 @@ def _handle_claude_hook(
             return {}
 
         notice = _format_messages_notice(room, delivered, for_stop=True)
+        jeopardy = guards.session_jeopardy_notice(hub, session_key)
+        if jeopardy:
+            notice = f"{notice}\n\n{jeopardy}"
         return {
             "decision": "block",
             "reason": notice,
