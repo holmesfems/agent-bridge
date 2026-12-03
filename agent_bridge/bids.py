@@ -18,13 +18,14 @@ SQLite WAL task board:
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 import uuid
 from typing import Any
 
 from . import tasks
-from .hub import BridgeHub, MemberIdentity
+from .hub import BridgeHub, MemberIdentity, normalize_skills
 
 DEFAULT_REPLY_BY_SECONDS = 300.0
 MIN_REPLY_BY_SECONDS = 0.05
@@ -88,6 +89,10 @@ def ensure_bids_schema(hub: BridgeHub) -> None:
     tasks.ensure_tasks_schema(hub)
     with hub._connect() as conn:
         conn.executescript(BIDS_SCHEMA_SQL)
+        conn.execute("BEGIN IMMEDIATE")
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(task_cfps)")}
+        if "desired_skills_json" not in columns:
+            conn.execute("ALTER TABLE task_cfps ADD COLUMN desired_skills_json TEXT NOT NULL DEFAULT '[]'")
 
 
 def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
@@ -273,6 +278,7 @@ def _row_to_cfp(
         "manager_member_id": row["manager_member_id"],
         "manager_name": row["manager_name"],
         "criteria": row["criteria"],
+        "desired_skills": json.loads(row["desired_skills_json"]),
         "reply_by": reply_by,
         "reply_by_remaining_seconds": remaining,
         "deadline_passed": now > reply_by,
@@ -301,6 +307,7 @@ def open_cfp(
     task_id: str,
     manager: MemberIdentity,
     criteria: str = "",
+    desired_skills: list[str] | None = None,
     reply_by_seconds: float = DEFAULT_REPLY_BY_SECONDS,
     lease_seconds: float = tasks.DEFAULT_LEASE_SECONDS,
     on_no_bids: str = "open",
@@ -317,6 +324,7 @@ def open_cfp(
 
     reply_window = _clamp_reply_by(reply_by_seconds)
     work_lease = tasks._clamp_lease(lease_seconds)
+    skills = normalize_skills(desired_skills or [])
     clean_criteria = criteria.strip() if criteria else ""
 
     ensure_bids_schema(hub)
@@ -399,10 +407,10 @@ def open_cfp(
         conn.execute(
             """
             INSERT INTO task_cfps (
-                id, room, task_id, manager_member_id, manager_name, criteria,
+                id, room, task_id, manager_member_id, manager_name, criteria, desired_skills_json,
                 reply_by, lease_seconds, on_no_bids, status, version, created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 1, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 1, ?, ?)
             """,
             (
                 cfp_id,
@@ -411,6 +419,7 @@ def open_cfp(
                 manager.member_id,
                 manager.name,
                 clean_criteria,
+                json.dumps(skills),
                 reply_by,
                 work_lease,
                 fallback,
@@ -431,6 +440,8 @@ def open_cfp(
         f"[cfp open] {cfp_id} for {task_id}: {task_dict['title']}",
         f"Reply-by: {round(reply_window, 1)}s | Work lease: {round(work_lease, 1)}s | On no bids: {fallback}",
     ]
+    if skills:
+        body_lines.append("Desired skills: " + ", ".join(skills))
     if clean_criteria:
         body_lines.append(f"Criteria: {clean_criteria}")
     msg_res = hub.send_message(

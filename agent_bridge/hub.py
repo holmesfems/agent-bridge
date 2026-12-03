@@ -247,6 +247,11 @@ class MemberIdentity:
     name: str
 
 
+def normalize_skills(skills: list[str]) -> list[str]:
+    """Keep distinct nonblank labels in the order the member supplied."""
+    return list(dict.fromkeys(label.strip() for label in skills if label.strip()))
+
+
 class BridgeHub:
     """Thread- and multi-process-safe SQLite WAL message hub."""
 
@@ -266,8 +271,11 @@ class BridgeHub:
     def _init_schema(self) -> None:
         with self._connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            conn.execute("BEGIN IMMEDIATE")
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(members)").fetchall()}
             # Columns added after the first release; older hub.db files get them in place.
+            if "skills_json" not in cols:
+                conn.execute("ALTER TABLE members ADD COLUMN skills_json TEXT NOT NULL DEFAULT '[]'")
             if "handle" not in cols:
                 conn.execute("ALTER TABLE members ADD COLUMN handle TEXT")
             if "session_key" not in cols:
@@ -401,8 +409,10 @@ class BridgeHub:
         status: str = "active",
         pid: int | None = None,
         session_key: str | None = None,
+        skills: list[str] | None = None,
     ) -> dict[str, Any]:
         now = time.time()
+        skills_json = json.dumps(normalize_skills(skills)) if skills is not None else None
         pid_val = pid if pid is not None else os.getpid()
         norm_client = normalize_client(identity.client)
         with self._connect() as conn:
@@ -411,8 +421,8 @@ class BridgeHub:
             handle = self._assign_handle(conn, room, identity.member_id, norm_client, identity.name, now)
             conn.execute(
                 """
-                INSERT INTO members (member_id, room, client, name, workspace, status, pid, last_seen, created_at, handle, session_key)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO members (member_id, room, client, name, workspace, status, pid, last_seen, created_at, handle, session_key, skills_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, '[]'))
                 ON CONFLICT(member_id) DO UPDATE SET
                     room = excluded.room,
                     client = excluded.client,
@@ -422,7 +432,9 @@ class BridgeHub:
                     pid = excluded.pid,
                     last_seen = excluded.last_seen,
                     handle = excluded.handle,
-                    session_key = COALESCE(excluded.session_key, members.session_key)
+                    session_key = COALESCE(excluded.session_key, members.session_key),
+                    skills_json = CASE WHEN ? IS NULL AND members.room = excluded.room
+                        THEN members.skills_json ELSE excluded.skills_json END
                 """,
                 (
                     identity.member_id,
@@ -436,9 +448,13 @@ class BridgeHub:
                     now,
                     handle,
                     session_key or None,
+                    skills_json,
+                    skills_json,
                 ),
             )
+            profile = conn.execute("SELECT skills_json FROM members WHERE member_id = ?", (identity.member_id,)).fetchone()
         return {
+            "skills": json.loads(profile["skills_json"]),
             "member_id": identity.member_id,
             "room": room,
             "client": norm_client,
@@ -512,6 +528,7 @@ class BridgeHub:
                 "handle": row["handle"],
                 "workspace": row["workspace"],
                 "status": row["status"] if online else "offline",
+                "skills": json.loads(row["skills_json"]),
                 "online": online,
                 "last_seen_ago_seconds": round(age, 1),
             }
