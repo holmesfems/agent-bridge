@@ -270,16 +270,24 @@ def test_server_mcp_contract_net_tools_end_to_end(tmp_path: Path, monkeypatch) -
     bidder_tools = {t.name: t.fn for t in bidder_mcp._tool_manager.list_tools()}
 
     room = "room-mcp-bids"
+    profile = json.loads(bidder_tools["bridge_join"](room=room, skills=[" Python ", "", "Python"]))
+    assert profile["me"]["skills"] == ["Python"]
+    assert json.loads(bidder_tools["bridge_join"](room=room))["me"]["skills"] == ["Python"]
+    members = json.loads(mgr_tools["bridge_who"](room=room))["members"]
+    assert next(m for m in members if m["member_id"] == profile["me"]["member_id"])["skills"] == ["Python"]
     tid = json.loads(mgr_tools["bridge_task_create"](title="MCP bid task", room=room))["task"]["id"]
 
     cfp_res = json.loads(
         mgr_tools["bridge_cfp"](
-            task_id=tid, criteria="Needs MCP tool expertise",
+            task_id=tid, criteria="Needs MCP tool expertise", desired_skills=[" MCP ", "MCP"],
             reply_by_seconds=120, lease_seconds=600, on_no_bids="escalated", room=room,
         )
     )
     assert cfp_res["ok"] is True
     cfp_id = cfp_res["cfp"]["id"]
+
+    assert cfp_res["cfp"]["desired_skills"] == ["MCP"]
+    assert "Desired skills: MCP" in cfp_res["message"]["body"]
 
     # Bidder cannot regular-claim while bidding
     blocked_claim = json.loads(bidder_tools["bridge_claim"](task_id=tid, room=room))
@@ -304,6 +312,7 @@ def test_server_mcp_contract_net_tools_end_to_end(tmp_path: Path, monkeypatch) -
 
     # Winning bidder reads private claim_token via bridge_bids and completes task
     bidder_cfps = json.loads(bidder_tools["bridge_bids"](cfp_id=cfp_id, room=room))
+    assert bidder_cfps["cfps"][0]["desired_skills"] == ["MCP"]
     assert bidder_cfps["count"] == 1
     my_claim = bidder_cfps["cfps"][0]["my_claim"]
     assert my_claim is not None
@@ -317,3 +326,5 @@ def test_server_mcp_contract_net_tools_end_to_end(tmp_path: Path, monkeypatch) -
     )
     assert done["ok"] is True
     assert done["task"]["status"] == "done"
+
+    assert json.loads(bidder_tools["bridge_join"](room=room, skills=[]))["me"]["skills"] == []

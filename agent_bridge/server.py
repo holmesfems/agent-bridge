@@ -87,6 +87,7 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
         workspace: str | None = None,
         status: str = "active",
         session_id: str | None = None,
+        skills: list[str] | None = None,
     ) -> str:
         """Join an agent-bridge room, register online presence, and return peers + unread messages.
 
@@ -98,6 +99,7 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
             room: Optional room ID. Defaults to a deterministic ID derived from the workspace git root.
             name: Optional custom handle in this room (defaults to '<client>#N').
             workspace: Optional workspace directory path used to derive the default room.
+            skills: Self-described specialties. Omit to keep them in this room, or pass [] to clear.
             status: Presence status ('active', 'waiting', or 'idle').
             session_id: Optional host conversation/session ID, to pair this MCP member with
                 the host's hooks when automatic pairing is ambiguous (several sessions open).
@@ -113,6 +115,7 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
             workspace=resolved_ws,
             status=status,
             session_key=f"{ident.client}:{sid}" if sid else None,
+            skills=skills,
         )
         proposal_board.register_host_session(resolved_room, ident)
         peers = rt.hub.list_members(resolved_room, include_offline=False)
@@ -947,6 +950,7 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
         on_no_bids: str = "open",
         room: str | None = None,
         workspace: str | None = None,
+        desired_skills: list[str] | None = None,
     ) -> str:
         """Open a time-bounded Call for Proposals (CFP) on an open task (FIPA Contract Net).
 
@@ -957,6 +961,7 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
 
         Args:
             task_id: Ready 'open' task ID to solicit bids for.
+            desired_skills: Optional specialties that help bidders assess fit. Anyone may propose.
             criteria: What bidders should explain or meet (skills, approach, availability).
             reply_by_seconds: Deadline window in seconds to accept proposals (default 300).
             lease_seconds: Work lease duration once awarded (default 600, max 1800).
@@ -968,7 +973,7 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
         return _json(
             bids.open_cfp(
                 rt.hub, resolved_room, task_id=task_id, manager=ident,
-                criteria=criteria, reply_by_seconds=reply_by_seconds,
+                criteria=criteria, desired_skills=desired_skills, reply_by_seconds=reply_by_seconds,
                 lease_seconds=lease_seconds, on_no_bids=on_no_bids,
                 workspace=resolved_ws,
             )

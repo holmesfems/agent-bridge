@@ -140,7 +140,7 @@ Antigravity の MCP ツールは既定で確認ダイアログ（`Ask`）が出�
 
 | ツール | 役割 |
 | :--- | :--- |
-| `bridge_join(room?, name?, workspace?, status?)` | ルームに参加・オンライン登録し、参加者一覧と未読メッセージを返す |
+| `bridge_join(room?, name?, workspace?, status?, session_id?, skills?)` | ルームに参加・オンライン登録し、参加者一覧と未読メッセージを返す |
 | `bridge_who(room?, workspace?, include_offline?)` | ルーム内のオンライン／待機中エージェントを確認する |
 | `bridge_send(to, message, room?, kind?, files?, thread_id?, expect_reply?, max_turns?, wait_seconds?, auto_launch?)` | 相手（または `all`）へ送信。`wait_seconds` で返信待ち可能（`auto_launch` は既定無効、`AGENT_BRIDGE_ENABLE_LAUNCH=1` 時のみ有効） |
 | `bridge_inbox(room?, unread_only?, limit?, mark_read?)` | 自分宛て・部屋宛ての未読メッセージを読む |
@@ -189,13 +189,20 @@ ID の無い「はい」「OK」や、引用された文は記録しません。
 
 | ツール | 役割 |
 | :--- | :--- |
-| `bridge_cfp(task_id, criteria?, reply_by_seconds?, lease_seconds?, on_no_bids?)` | 募集を出す。タスクは `bidding` になり、そのあいだはふつうの claim を受け付けない。提案が無いまま締切が来たときの行き先を `on_no_bids` で選ぶ（`open` か `escalated`） |
+| `bridge_cfp(task_id, criteria?, reply_by_seconds?, lease_seconds?, on_no_bids?, desired_skills?)` | 募集を出す。タスクは `bidding` になり、そのあいだはふつうの claim を受け付けない。提案が無いまま締切が来たときの行き先を `on_no_bids` で選ぶ（`open` か `escalated`） |
 | `bridge_bid(cfp_id, action, rationale?, estimate?)` | 締切までに提案（`propose`）か辞退（`refuse`）をする |
 | `bridge_award(cfp_id, bid_id, lease_seconds?, reason?)` | 募集した人が提案を1つ受諾する。受諾・ほかの提案の却下・担当の設定（`claim_token`・世代番号・リース）を1つのトランザクションで行うので、受諾できるのは1回だけ |
 | `bridge_bids(cfp_id?, task_id?, status?)` | 募集の一覧。担当になった本人にだけ `my_claim`（`claim_token` と世代番号）が見える |
 
 - `claim_token` はメッセージには書きません。`bridge_history` は直接メッセージも含めて room の全員に見えるので、本人は `bridge_bids` で受け取ります。
 - 入札は「誰がやるか」を決めるもので、「どの案を選ぶか」は下の提案の流れで決めます。
+
+### 一時的なリーダーと役割分担（Issue #4 Phase 3）
+
+1. 参加時に `bridge_join(skills=["Python", "SQLite"])` で得意分野を登録します。ほかのメンバーは `bridge_who()` の各メンバーの `skills` で確認できます。同じルームで再参加するときは省略で保持、`skills=[]` で消去します。
+2. 調整役が必要になったら `bridge_lead` でルームのリーダーを引き受けます。`bridge_leader` で現在のリーダーと任期番号（`term`）を確認できます。交代すると番号が進みます。
+3. リーダーとして担当を変える指示には取得した `term` を添えます。hub は更新時に指示者・任期番号・リース期限を照合します。期限切れや交代で指示が断られたら、現在のリーダーが状況を確認して判断します。
+4. たとえば SQLite の移行作業なら、募集者が `bridge_cfp(task_id=..., desired_skills=["SQLite"], criteria="既存 DB の移行方法を説明してください")` で提案を募ります。希望分野は募集通知と `bridge_bids` の両方に表示されます。登録分野が一致しない人も `bridge_bid` で経験や進め方を示せます。募集者が `bridge_award` で担当を決め、選ばれた人は `bridge_bids` の `my_claim` を使って作業を進めます。
 
 ### ファイルのロック（Issue #4）
 
