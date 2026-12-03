@@ -25,6 +25,7 @@ from .hub import BridgeHub, MemberIdentity
 from . import approvals, tasks
 from .launcher import launch_session
 from .watch import watch_messages
+from .proposals import ProposalBoard
 
 INSTRUCTIONS = """\
 agent-bridge connects live AI coding agents (Antigravity, Claude Code, Codex, etc.)
@@ -435,6 +436,124 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
                     hub=rt.hub,
                 )
             )
+
+    proposal_board = ProposalBoard(rt.hub)
+
+    def _proposal_room(room: str | None, workspace: str | None) -> tuple[str, MemberIdentity]:
+        resolved_room, resolved_ws = resolve_room(room=room, workspace=workspace)
+        ident = rt.identity()
+        rt.hub.join_room(resolved_room, ident, workspace=resolved_ws, status="active")
+        return resolved_room, ident
+
+    @mcp.tool()
+    def bridge_propose(
+        question: str,
+        participants: list[str],
+        reply_by: float,
+        choices: list[str] | None = None,
+        review_rounds: int = 1,
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """Open a proposal. Give room member handles or IDs and a Unix deadline in seconds.
+
+        Drafts are independent and stay private until everyone submits or the deadline is
+        observed. Supply choices for voting, or omit them for a reasoned proposer decision.
+        Use 0 to skip review. The default is one round.
+        """
+        resolved_room, ident = _proposal_room(room, workspace)
+        return _json(proposal_board.create(
+            resolved_room, ident, question=question, participants=participants, reply_by=reply_by,
+            choices=choices, review_rounds=review_rounds,
+        ))
+
+    @mcp.tool()
+    def bridge_draft(
+        proposal_id: str,
+        body: str,
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """Submit your one private initial draft as a listed participant."""
+        resolved_room, ident = _proposal_room(room, workspace)
+        return _json(proposal_board.draft(resolved_room, ident, proposal_id, body))
+
+    @mcp.tool()
+    def bridge_review(
+        proposal_id: str,
+        review_round: int,
+        body: str = "",
+        evidence: list[str] | None = None,
+        blocking: bool = False,
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """Record one review in the current round. Support blocking objections with evidence.
+
+        Cite a file, test or original source for an objection. Submit an empty review
+        if you have no comments. A later review may resolve an earlier objection.
+        """
+        resolved_room, ident = _proposal_room(room, workspace)
+        return _json(proposal_board.review(
+            resolved_room, ident, proposal_id, review_round, body, evidence, blocking,
+        ))
+
+    @mcp.tool()
+    def bridge_close_review(
+        proposal_id: str,
+        review_round: int,
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """As proposer, close a review round when participants are unavailable."""
+        resolved_room, ident = _proposal_room(room, workspace)
+        return _json(proposal_board.close_review(resolved_room, ident, proposal_id, review_round))
+
+    @mcp.tool()
+    def bridge_vote(
+        proposal_id: str,
+        choice: str,
+        reason: str,
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """Vote once for a listed choice. A completed ballot without a majority escalates."""
+        resolved_room, ident = _proposal_room(room, workspace)
+        return _json(proposal_board.vote(resolved_room, ident, proposal_id, choice, reason))
+
+    @mcp.tool()
+    def bridge_decide(
+        proposal_id: str,
+        reason: str,
+        escalate: bool = False,
+        outcome: str = "",
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """As proposer, give a free-form outcome and reason, or escalate a revealed proposal."""
+        resolved_room, ident = _proposal_room(room, workspace)
+        return _json(proposal_board.decide(
+            resolved_room, ident, proposal_id, reason, escalate=escalate, outcome=outcome,
+        ))
+
+    @mcp.tool()
+    def bridge_proposals(
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """List proposal summaries and reveal any drafts whose deadline has passed."""
+        resolved_room, ident = _proposal_room(room, workspace)
+        return _json(proposal_board.list(resolved_room, ident))
+
+    @mcp.tool()
+    def bridge_proposal(
+        proposal_id: str,
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """Read a proposal. Before reveal only your own draft is visible."""
+        resolved_room, ident = _proposal_room(room, workspace)
+        return _json(proposal_board.get(resolved_room, ident, proposal_id))
 
     def _task_room(room: str | None, workspace: str | None) -> tuple[str, str, MemberIdentity]:
         resolved_room, resolved_ws = resolve_room(room=room, workspace=workspace)
