@@ -114,6 +114,7 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
             status=status,
             session_key=f"{ident.client}:{sid}" if sid else None,
         )
+        proposal_board.register_host_session(resolved_room, ident)
         peers = rt.hub.list_members(resolved_room, include_offline=False)
         unread = rt.hub.get_inbox(
             resolved_room,
@@ -537,12 +538,13 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
                 )
             )
 
-    proposal_board = ProposalBoard(rt.hub)
+    proposal_board = ProposalBoard(rt.hub, host_session_id=os.environ.get("AGENT_BRIDGE_SESSION_ID", ""))
 
     def _proposal_room(room: str | None, workspace: str | None) -> tuple[str, MemberIdentity]:
         resolved_room, resolved_ws = resolve_room(room=room, workspace=workspace)
         ident = rt.identity()
         rt.hub.join_room(resolved_room, ident, workspace=resolved_ws, status="active")
+        proposal_board.register_host_session(resolved_room, ident)
         return resolved_room, ident
 
     @mcp.tool()
@@ -554,17 +556,19 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
         review_rounds: int = 1,
         room: str | None = None,
         workspace: str | None = None,
+        vote_seconds: float | None = None,
     ) -> str:
         """Open a proposal. Give room member handles or IDs and a Unix deadline in seconds.
 
         Drafts are independent and stay private until everyone submits or the deadline is
         observed. Supply choices for voting, or omit them for a reasoned proposer decision.
-        Use 0 to skip review. The default is one round.
+        Use 0 to skip review. The default is one round. The voting window starts when
+        voting opens and defaults to the original draft window. Override it with vote_seconds.
         """
         resolved_room, ident = _proposal_room(room, workspace)
         return _json(proposal_board.create(
             resolved_room, ident, question=question, participants=participants, reply_by=reply_by,
-            choices=choices, review_rounds=review_rounds,
+            choices=choices, review_rounds=review_rounds, vote_seconds=vote_seconds,
         ))
 
     @mcp.tool()
@@ -617,7 +621,7 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
         room: str | None = None,
         workspace: str | None = None,
     ) -> str:
-        """Vote once for a listed choice. A completed ballot without a majority escalates."""
+        """Vote once before vote_by. At the deadline, count the votes cast and require a majority."""
         resolved_room, ident = _proposal_room(room, workspace)
         return _json(proposal_board.vote(resolved_room, ident, proposal_id, choice, reason))
 
@@ -641,7 +645,7 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
         room: str | None = None,
         workspace: str | None = None,
     ) -> str:
-        """List proposal summaries and reveal any drafts whose deadline has passed."""
+        """List proposal summaries and apply any elapsed draft and voting deadlines."""
         resolved_room, ident = _proposal_room(room, workspace)
         return _json(proposal_board.list(resolved_room, ident))
 
@@ -654,6 +658,30 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
         """Read a proposal. Before reveal only your own draft is visible."""
         resolved_room, ident = _proposal_room(room, workspace)
         return _json(proposal_board.get(resolved_room, ident, proposal_id))
+
+    @mcp.tool()
+    def bridge_proposal_reconnect_token(
+        proposal_id: str,
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """As a current participant or proposer, get a one-time private reconnect token.
+
+        Keep the token private. It is needed only if your host provides no verified session ID.
+        """
+        resolved_room, ident = _proposal_room(room, workspace)
+        return _json(proposal_board.reconnect_token(resolved_room, ident, proposal_id))
+
+    @mcp.tool()
+    def bridge_proposal_reconnect(
+        proposal_id: str,
+        reconnect_token: str | None = None,
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """Bind your new member ID using the same host session or your private reconnect token."""
+        resolved_room, ident = _proposal_room(room, workspace)
+        return _json(proposal_board.reconnect(resolved_room, ident, proposal_id, reconnect_token))
 
     def _task_room(room: str | None, workspace: str | None) -> tuple[str, str, MemberIdentity]:
         resolved_room, resolved_ws = resolve_room(room=room, workspace=workspace)
@@ -888,13 +916,14 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
         """End a task in a non-'done' terminal state ('failed', 'canceled', 'rejected', or 'escalated').
 
         Ending a 'claimed' task requires its active `claim_token` (and optional `generation`).
-        Tasks in 'open', 'waiting_user', or 'waiting_approval' can be ended without a token.
+        For an open or paused task, its creator can end it directly. Other members must
+        give a reason, which will be recorded and posted to the room.
         Downstream tasks depending on this task will stay non-ready and list it in `stopped_deps`.
 
         Args:
             task_id: Task to terminate.
             status: One of 'failed', 'canceled', 'rejected', or 'escalated'.
-            reason: Short summary of why the task ended (e.g. escalation options or failure cause).
+            reason: Why the task ended. Required if you are ending someone else's open or paused task.
             claim_token: Required when the task is currently 'claimed'.
             generation: Optional per-task generation check.
             room: Optional room ID (defaults to workspace room).
