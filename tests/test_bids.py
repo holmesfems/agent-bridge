@@ -168,7 +168,10 @@ def test_award_only_once_concurrent_and_private_claim_token(tmp_path: Path) -> N
         room, client=winner_ident.client, name=winner_ident.name,
         member_id=winner_ident.member_id, unread_only=False, mark_read=False,
     )
-    assert any(token in m["body"] for m in winner_inbox)
+    # The winner is told to fetch the token; the token itself is never put in a message,
+    # because bridge_history shows every message in the room, direct ones included.
+    assert any("bridge_bids" in m["body"] for m in winner_inbox)
+    assert all(token not in m["body"] for m in hub.get_history(room, limit=200))
 
     # Loser and non-winner manager NEVER see claim_token in list_cfps or inbox
     loser_view = list_cfps(hub, room, cfp_id=cfp_id, viewer_member_id=loser_ident.member_id, _now=t0 + 21)

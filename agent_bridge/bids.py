@@ -9,8 +9,9 @@ SQLite WAL task board:
 - ``award_bid`` atomically accepts one in-deadline proposal, rejects the rest, and
   claims the task (issuing a private ``claim_token``, incremented ``generation``, and
   work lease) inside a single ``BEGIN IMMEDIATE`` SQLite transaction.
-- Only the winning bidder receives ``claim_token`` (via a direct message and via
-  ``list_cfps``/``get_cfp`` when ``viewer_member_id`` matches the winner).
+- Only the winning bidder receives ``claim_token``, through ``list_cfps``/``get_cfp``
+  when ``viewer_member_id`` matches the winner. It is never put in a message, since
+  room history shows every message, direct ones included.
 - If ``reply_by`` passes with zero ``propose`` bids, the CFP closes as ``expired`` and
   the task transitions to the manager-chosen fallback (``open`` or ``escalated``).
 """
@@ -587,8 +588,8 @@ def award_bid(
 
     Acceptance and task assignment (``claim_token``, ``generation + 1``, ``lease_until``)
     happen in a single ``BEGIN IMMEDIATE`` transaction. ``claim_token`` is delivered
-    privately to the winning bidder (via a direct message and via ``list_cfps`` when
-    queried by the winner) and is only included in this return value if the manager
+    privately to the winning bidder (through ``list_cfps`` when queried by the winner;
+    the direct message only tells them to fetch it) and is only included in this return value if the manager
     awarded to themselves; other members never see the token.
     """
     ensure_bids_schema(hub)
@@ -779,10 +780,12 @@ def award_bid(
         viewer_member_id=manager.member_id,
     )
 
-    # Direct message strictly to the winning bidder carrying the private claim_token.
+    # Tell the winner it owns the task. The claim_token is not written here: messages are
+    # visible to the whole room through bridge_history, so the winner fetches it from
+    # bridge_bids (my_claim), which only shows it to the winner.
     dm_lines = [
         f"[bid accepted] {cfp_id} / {bid_id} -> you now own {task_id}: {task_dict['title']}",
-        f"claim_token: {claim_token}",
+        f"Call bridge_bids(cfp_id='{cfp_id}') to get your claim_token (my_claim).",
         f"generation: {new_generation}",
         f"lease_seconds: {round(work_lease, 1)}",
     ]

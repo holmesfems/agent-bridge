@@ -1014,7 +1014,7 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
 
         Accepts the winning bid, rejects other proposals, and claims the task (issuing a new
         claim_token, generation, and work lease) in a single transaction. Only the winning
-        bidder receives `claim_token` (via direct message and bridge_bids).
+        bidder can read `claim_token`, through bridge_bids (my_claim).
 
         Args:
             cfp_id: Open CFP ID.
