@@ -97,6 +97,13 @@ def ensure_tasks_schema(hub: BridgeHub) -> None:
             conn.execute("ALTER TABLE tasks ADD COLUMN approval_id TEXT")
         if "status_reason" not in cols:
             conn.execute("ALTER TABLE tasks ADD COLUMN status_reason TEXT NOT NULL DEFAULT ''")
+        # Phase 3-B: a leader directive can reserve an open task for one member.
+        if "assigned_to" not in cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN assigned_to TEXT")
+        if "assigned_name" not in cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN assigned_name TEXT")
+        if "assigned_term" not in cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN assigned_term INTEGER")
 
 
 @contextmanager
@@ -271,6 +278,9 @@ def _row_to_task(
         "generation": int(row["generation"]),
         "approval_id": row["approval_id"],
         "status_reason": str(row["status_reason"] or ""),
+        "assigned_to": row["assigned_to"],
+        "assigned_name": row["assigned_name"],
+        "assigned_term": int(row["assigned_term"]) if row["assigned_term"] is not None else None,
         "version": int(row["version"]),
         "created_by": row["created_by"],
         "result_summary": row["result_summary"],
@@ -455,6 +465,17 @@ def claim_task(
                     "owner_member_id": chosen["owner_member_id"],
                     "error": f"Task '{target_id}' is not open (status={chosen['status']}).",
                 }
+            if chosen["assigned_to"] and chosen["assigned_to"] != owner_id:
+                return {
+                    "ok": False,
+                    "forbidden": True,
+                    "assigned_to": chosen["assigned_to"],
+                    "assigned_term": chosen["assigned_term"],
+                    "error": (
+                        f"Task '{target_id}' is assigned to '{chosen['assigned_name'] or chosen['assigned_to']}' "
+                        f"by the leader (term {chosen['assigned_term']})."
+                    ),
+                }
             deps = _parse_json_list(chosen["deps_json"])
             unmet = [d for d in deps if status_by_id.get(d) != "done"]
             if unmet:
@@ -470,6 +491,8 @@ def claim_task(
         else:
             for r in rows:
                 if r["status"] != "open":
+                    continue
+                if r["assigned_to"] and r["assigned_to"] != owner_id:
                     continue
                 unmet = [d for d in _parse_json_list(r["deps_json"]) if status_by_id.get(d) != "done"]
                 if not unmet:
@@ -498,6 +521,9 @@ def claim_task(
                 generation = generation + 1,
                 approval_id = NULL,
                 status_reason = '',
+                assigned_to = NULL,
+                assigned_name = NULL,
+                assigned_term = NULL,
                 version = version + 1,
                 updated_at = ?
             WHERE id = ?
@@ -1264,6 +1290,9 @@ def end_task(
                     lease_until = NULL,
                     lease_seconds = NULL,
                     status_reason = ?,
+                    assigned_to = NULL,
+                    assigned_name = NULL,
+                    assigned_term = NULL,
                     version = version + 1,
                     updated_at = ?,
                     completed_at = ?

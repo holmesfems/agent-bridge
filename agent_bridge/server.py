@@ -22,7 +22,7 @@ from .config import (
     resolve_room,
 )
 from .hub import BridgeHub, MemberIdentity
-from . import approvals, bids, guards, locks, tasks
+from . import approvals, bids, directives, guards, locks, tasks
 from .launcher import launch_session
 from .watch import watch_messages
 from .proposals import ProposalBoard
@@ -1058,6 +1058,66 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
             status=status, viewer_member_id=ident.member_id,
         )
         return _json({"room": resolved_room, "count": len(items), "cfps": items})
+
+    @mcp.tool()
+    def bridge_direct(
+        action: str,
+        term: int,
+        task_id: str | None = None,
+        member: str | None = None,
+        reason: str = "",
+        cfp_id: str | None = None,
+        bid_id: str | None = None,
+        criteria: str = "",
+        reply_by_seconds: int = 300,
+        lease_seconds: int | None = None,
+        on_no_bids: str = "open",
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """Issue a leader directive that changes the task board (Issue #4 Phase 3).
+
+        Only the room's current leader can do this, quoting the current `term` (from
+        bridge_leader / bridge_lead). The hub checks leader, term and leader lease in the
+        same transaction that changes the task, so an old leader's directive is refused
+        even if nobody else has heard of the new term yet. On refusal the result has
+        `stale_leader: true`, `reason`, and the current term and leader. Directives do not
+        extend the leader lease; keep it alive with bridge_lead.
+
+        Actions:
+            assign: reserve an open task for `member`; only they can bridge_claim it.
+            revoke: return a claimed or waiting task to open (needs `reason`); the old
+                claim_token stops working.
+            cancel: end an open, claimed or waiting task as canceled (needs `reason`).
+            cfp: open a CFP on `task_id` as leader (`criteria`, `reply_by_seconds`,
+                `lease_seconds`, `on_no_bids` as in bridge_cfp).
+            award: award `bid_id` on `cfp_id`, even a CFP someone else opened.
+
+        Args:
+            action: 'assign', 'revoke', 'cancel', 'cfp' or 'award'.
+            term: The leader term you hold.
+            task_id: Target task (assign, revoke, cancel, cfp).
+            member: Handle or member_id to assign to (assign).
+            reason: Why; required for revoke and cancel, announced to the room.
+            cfp_id: CFP to award (award).
+            bid_id: Winning bid (award).
+            criteria: CFP criteria (cfp).
+            reply_by_seconds: CFP reply-by window (cfp, default 300).
+            lease_seconds: Work lease for the winner (cfp, award).
+            on_no_bids: 'open' or 'escalated' (cfp).
+            room: Optional room ID (defaults to workspace room).
+            workspace: Optional workspace path.
+        """
+        resolved_room, resolved_ws, ident = _task_room(room, workspace)
+        return _json(
+            directives.issue(
+                rt.hub, resolved_room, sender=ident, action=action, term=term,
+                task_id=task_id, member=member, reason=reason, cfp_id=cfp_id,
+                bid_id=bid_id, criteria=criteria, reply_by_seconds=reply_by_seconds,
+                lease_seconds=lease_seconds, on_no_bids=on_no_bids,
+                workspace=resolved_ws,
+            )
+        )
 
     @mcp.tool()
     def bridge_request_approval(

@@ -21,7 +21,9 @@ from __future__ import annotations
 import sqlite3
 import time
 import uuid
-from typing import Any
+from typing import Any, Callable
+
+TxGuard = Callable[[sqlite3.Connection, float], "dict[str, Any] | None"]
 
 from . import tasks
 from .hub import BridgeHub, MemberIdentity
@@ -305,9 +307,14 @@ def open_cfp(
     lease_seconds: float = tasks.DEFAULT_LEASE_SECONDS,
     on_no_bids: str = "open",
     workspace: str = "",
+    guard: TxGuard | None = None,
     _now: float | None = None,
 ) -> dict[str, Any]:
-    """Open a Call for Proposals (CFP) on a ready ``open`` task, putting it in ``bidding``."""
+    """Open a Call for Proposals (CFP) on a ready ``open`` task, putting it in ``bidding``.
+
+    ``guard`` (Phase 3-B) runs first inside the transaction; a dict it returns is returned
+    as-is and nothing changes. Leader directives use it to fence the CFP by leader term.
+    """
     fallback = (on_no_bids or "open").strip().lower()
     if fallback not in ON_NO_BIDS_MODES:
         return {
@@ -327,6 +334,10 @@ def open_cfp(
     tasks._sync_denied_approvals(hub, room, now=now)
 
     with tasks._immediate_tx(hub) as conn:
+        if guard is not None:
+            refused = guard(conn, now)
+            if refused is not None:
+                return refused
         _expire_empty_cfps_in_tx(conn, room, now)
         tasks._reclaim_expired_in_tx(conn, room, now)
         rows = conn.execute(
@@ -582,9 +593,15 @@ def award_bid(
     lease_seconds: float | None = None,
     reason: str = "",
     workspace: str = "",
+    guard: TxGuard | None = None,
+    manager_override: bool = False,
     _now: float | None = None,
 ) -> dict[str, Any]:
     """Award an open CFP to one in-deadline proposal and claim the task atomically.
+
+    ``guard`` runs first inside the transaction (see ``open_cfp``). ``manager_override``
+    lets someone other than the CFP manager award; only pass it together with a guard
+    that proves the caller's authority (Phase 3-B: the current leader).
 
     Acceptance and task assignment (``claim_token``, ``generation + 1``, ``lease_until``)
     happen in a single ``BEGIN IMMEDIATE`` transaction. ``claim_token`` is delivered
@@ -597,6 +614,10 @@ def award_bid(
     clean_reason = reason.strip() if reason else ""
 
     with tasks._immediate_tx(hub) as conn:
+        if guard is not None:
+            refused = guard(conn, now)
+            if refused is not None:
+                return refused
         _expire_empty_cfps_in_tx(conn, room, now)
         cfp_row = conn.execute(
             "SELECT * FROM task_cfps WHERE room = ? AND id = ?",
@@ -608,7 +629,7 @@ def award_bid(
                 "not_found": True,
                 "error": f"CFP '{cfp_id}' not found in room '{room}'.",
             }
-        if cfp_row["manager_member_id"] != manager.member_id:
+        if cfp_row["manager_member_id"] != manager.member_id and not (manager_override and guard is not None):
             return {
                 "ok": False,
                 "forbidden": True,
@@ -715,6 +736,9 @@ def award_bid(
                 generation = generation + 1,
                 approval_id = NULL,
                 status_reason = ?,
+                assigned_to = NULL,
+                assigned_name = NULL,
+                assigned_term = NULL,
                 version = version + 1,
                 updated_at = ?
             WHERE id = ?
