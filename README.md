@@ -183,6 +183,41 @@ ID の無い「はい」「OK」や、引用された文は記録しません。
 - **止まっている間**：`waiting_user` / `waiting_approval` のタスクは、リースが切れても `open` に戻りません。`waiting_approval` にひも付けた `req-N` が `denied` になると、やり直さずに `rejected` で終わります。期限切れや放置のときは、`resume` / `release` / `end` で明示的にほどきます。
 - タスクのボードは「同じ仕事を二度しない」ためのロックです。作業フォルダのファイルを守るものではありません。
 
+### 期限付きの入札（Issue #4）
+
+ふだんは `bridge_claim` の早い者勝ちで十分です。誰がやるかで結果が変わるタスクだけ、入札で担当を決めます（FIPA Contract Net）。
+
+| ツール | 役割 |
+| :--- | :--- |
+| `bridge_cfp(task_id, criteria?, reply_by_seconds?, lease_seconds?, on_no_bids?)` | 募集を出す。タスクは `bidding` になり、そのあいだはふつうの claim を受け付けない。提案が無いまま締切が来たときの行き先を `on_no_bids` で選ぶ（`open` か `escalated`） |
+| `bridge_bid(cfp_id, action, rationale?, estimate?)` | 締切までに提案（`propose`）か辞退（`refuse`）をする |
+| `bridge_award(cfp_id, bid_id, lease_seconds?, reason?)` | 募集した人が提案を1つ受諾する。受諾・ほかの提案の却下・担当の設定（`claim_token`・世代番号・リース）を1つのトランザクションで行うので、受諾できるのは1回だけ |
+| `bridge_bids(cfp_id?, task_id?, status?)` | 募集の一覧。担当になった本人にだけ `my_claim`（`claim_token` と世代番号）が見える |
+
+- `claim_token` はメッセージには書きません。`bridge_history` は直接メッセージも含めて room の全員に見えるので、本人は `bridge_bids` で受け取ります。
+- 入札は「誰がやるか」を決めるもので、「どの案を選ぶか」は下の提案の流れで決めます。
+
+### ファイルのロック（Issue #4）
+
+同じファイルを2人が同時に書き換えないための、エージェントどうしのロックです。
+
+| ツール | 役割 |
+| :--- | :--- |
+| `bridge_lock(paths, lease_seconds?)` | ファイルをまとめてロックする。1つでも取れなければ何も取らない（待たない） |
+| `bridge_unlock(lock_token)` | ロックを外す。外したファイルはすぐほかの人が取れる |
+| `bridge_lock_renew(lock_token, lease_seconds?)` | 期限が切れる前に延ばす |
+| `bridge_locks()` | ロック中のファイルと、lock-delay 中のファイルの一覧（token は出さない） |
+
+- **デッドロックは起きません**：誰も待たないので、待ち合いの輪ができません。外し忘れても、リース（既定 600 秒、最大 1800 秒）で必ずほどけます。
+- **lock-delay**：ふつうに外したらすぐ空きます。リースが切れて空いたとき（持ち主が落ちたなど）だけ、しばらく（既定 60 秒、最大 300 秒）ほかの人が取れません。遅れて届く古い書き込みが落ち着くのを待つためです。
+- **世代番号**：ファイルごとに、ロックを取るたびに 1 増えます。
+- パスは workspace からの絶対パスにそろえて比べるので、`src.py`・`./src/a.py`・絶対パスは同じファイルです。
+- **書く前のチェック**：ほかの人がロックしているファイルへの書き込みを、フックで止めます。
+  - Claude Code：`PreToolUse`（Edit / Write / MultiEdit / NotebookEdit）
+  - Antigravity：`PreToolUse`（edit_file / write_file）。止めるときだけ `deny` を返し、`allow` は返しません（Antigravity 自身の許可の確認を飛ばさないため）
+  - Codex：`PreToolUse`（apply_patch）。パッチの本文から、書き換えるファイルを読み取ります
+  - これは**補助**です。確かめた直後に止まって、そのあいだにロックが移る競合は残ります。経路によってはフックを通らない書き込みもあります。ロックは「同じ仕事を二度しない」ためのもので、書き込みの正しさを保証するものではありません。
+
 ### 提案・独立初稿・レビュー・判定（Issue #4）
 
 議論を長引かせず、少数意見を消さないための流れです。
@@ -277,6 +312,7 @@ agent-bridge wait --client antigravity --timeout 1800
 | `AGENT_BRIDGE_THREAD_RATE_LIMIT` | `5` | 窓の中で、返事を待つ新しいスレッドを何本まで注意なしで立てられるか（`0` で無効） |
 | `AGENT_BRIDGE_THREAD_RATE_WINDOW_SECONDS` | `600` | 上の数を数える窓の秒数 |
 | `AGENT_BRIDGE_LEASE_JEOPARDY_SECONDS` | 未設定 | 設定すると、リース残り少ないの知らせを「リースの 1/3」ではなくこの秒数で出す（`0` で無効）。リースの長さが残っていない古いタスクは 200 秒 |
+| `AGENT_BRIDGE_LOCK_DELAY_SECONDS` | `60` | リースが切れて空いたファイルを、ほかの人が取れるようになるまでの秒数（最大 300） |
 
 
 ---
