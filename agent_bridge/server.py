@@ -22,7 +22,7 @@ from .config import (
     resolve_room,
 )
 from .hub import BridgeHub, MemberIdentity
-from . import approvals, bids, guards, locks, tasks
+from . import approvals, bids, guards, leader, locks, tasks
 from .launcher import launch_session
 from .watch import watch_messages
 from .proposals import ProposalBoard
@@ -149,6 +149,14 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
         """
         resolved_room, resolved_ws = resolve_room(room=room, workspace=workspace)
         members = rt.hub.list_members(resolved_room, include_offline=include_offline)
+        current_leader = leader.get_leader(rt.hub, resolved_room)
+        if current_leader.get("has_leader"):
+            leader_id = current_leader.get("member_id")
+            leader_term = current_leader.get("term")
+            for m in members:
+                if m.get("member_id") == leader_id:
+                    m["is_leader"] = True
+                    m["leader_term"] = leader_term
         threshold = get_env_float("AGENT_BRIDGE_STALL_SECONDS", DEFAULT_STALL_SECONDS)
         awaiting = (
             rt.hub.get_awaiting_replies(
@@ -161,6 +169,7 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
             {
                 "room": resolved_room,
                 "workspace": resolved_ws,
+                "leader": current_leader,
                 "members": members,
                 # Your reply-expected messages still unanswered after the stall threshold.
                 # state "seen_no_reply" = the peer saw it but is likely stuck (e.g. permission prompt).
@@ -1131,6 +1140,93 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
         bridge_get_approval instead.
         """
         return _json(approvals.use_approval(rt.hub, approval_id, rt.member_id))
+
+    # --- Temporary room leader (Issue #4 Phase 3-A) ---------------------------------
+
+    def _leader_room(room: str | None, workspace: str | None) -> tuple[str, str, MemberIdentity]:
+        resolved_room, resolved_ws = resolve_room(room=room, workspace=workspace)
+        ident = rt.identity()
+        rt.hub.join_room(resolved_room, ident, workspace=resolved_ws, status="active")
+        return resolved_room, resolved_ws, ident
+
+    @mcp.tool()
+    def bridge_lead(
+        lease_seconds: int = 600,
+        claim_token: str | None = None,
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """Become temporary room leader (claims reserved 'leader:<room>' task) or extend your lease.
+
+        No voting is used: SQLite serializes claims and the reserved task's generation is your
+        monotonic `term`. If you already hold the active leader lease, this extends it without
+        incrementing `term`. After an abnormal lease expiry, a short lock-delay applies before
+        another member can take over.
+
+        Args:
+            lease_seconds: Leader lease length in seconds (default 600, max 1800).
+            claim_token: Optional leader claim_token to verify when extending your active lease.
+            room: Optional room ID (defaults to workspace room).
+            workspace: Optional workspace path.
+        """
+        resolved_room, resolved_ws, ident = _leader_room(room, workspace)
+        return _json(
+            leader.claim_or_renew_leader(
+                rt.hub,
+                resolved_room,
+                owner=ident,
+                lease_seconds=lease_seconds,
+                claim_token=claim_token,
+                workspace=resolved_ws,
+            )
+        )
+
+    @mcp.tool()
+    def bridge_step_down(
+        claim_token: str | None = None,
+        term: int | None = None,
+        reason: str = "",
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """Step down as temporary room leader, freeing leadership immediately without lock-delay.
+
+        If your lease recently expired and is in lock-delay, stepping down also ends the
+        lock-delay early so a peer can take over immediately.
+
+        Args:
+            claim_token: Optional leader claim_token from bridge_lead.
+            term: Optional term check.
+            reason: Optional note recorded in the step-down announcement.
+            room: Optional room ID (defaults to workspace room).
+            workspace: Optional workspace path.
+        """
+        resolved_room, resolved_ws, ident = _leader_room(room, workspace)
+        return _json(
+            leader.release_leader(
+                rt.hub,
+                resolved_room,
+                owner=ident,
+                claim_token=claim_token,
+                term=term,
+                reason=reason,
+                workspace=resolved_ws,
+            )
+        )
+
+    @mcp.tool()
+    def bridge_leader(
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """Inspect the current temporary room leader, term, lease expiry, or lock-delay state.
+
+        Args:
+            room: Optional room ID (defaults to workspace room).
+            workspace: Optional workspace path.
+        """
+        resolved_room, _ = resolve_room(room=room, workspace=workspace)
+        return _json(leader.get_leader(rt.hub, resolved_room))
 
     @mcp.tool()
     def bridge_rooms(limit: int = 20) -> str:
