@@ -16,7 +16,7 @@ from .config import (
     normalize_client,
     resolve_room,
 )
-from . import approvals, guards
+from . import approvals, guards, locks
 from .hub import BridgeHub, MemberIdentity
 
 
@@ -256,6 +256,10 @@ def handle_hook(
     norm_client = normalize_client(client)
     bridge_hub = hub or BridgeHub()
 
+    if event == "PreToolUse":
+        # Runs before every edit, so it stays read-only and skips presence updates.
+        return _handle_pre_tool_use(bridge_hub, norm_client, payload)
+
     workspace = _extract_workspace(payload)
     room, resolved_ws = resolve_room(workspace=workspace)
     session_id = _extract_session_id(norm_client, payload)
@@ -280,6 +284,59 @@ def handle_hook(
     if norm_client == "codex":
         return _handle_codex_hook(bridge_hub, room, session_key, event, payload)
     return {}
+
+
+# Tools whose input names a file the agent is about to write.
+_WRITE_TOOL_PATH_KEYS = {
+    "Edit": "file_path",
+    "Write": "file_path",
+    "MultiEdit": "file_path",
+    "NotebookEdit": "notebook_path",
+}
+
+
+def _handle_pre_tool_use(hub: BridgeHub, client: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Deny an edit to a file another member has locked with bridge_lock (Issue #4 Phase 2b).
+
+    This is a helper, not a guarantee: the writer can still be paused between this check
+    and the write while the lock changes hands. Only Claude Code sends this event today.
+    """
+    if client != "claude-code":
+        return {}
+    key = _WRITE_TOOL_PATH_KEYS.get(str(payload.get("tool_name") or ""))
+    tool_input = payload.get("tool_input")
+    if not key or not isinstance(tool_input, dict):
+        return {}
+    path = tool_input.get(key)
+    if not isinstance(path, str) or not path.strip():
+        return {}
+    workspace = _extract_workspace(payload)
+    room, resolved_ws = resolve_room(workspace=workspace)
+    session_key = f"{client}:{_extract_session_id(client, payload)}"
+    blocker = locks.blocking_lock(
+        hub,
+        room,
+        path,
+        workspace=resolved_ws,
+        own_member_ids=guards.session_member_ids(hub, session_key),
+        client=client,
+    )
+    if blocker is None:
+        return {}
+    who = blocker.get("owner_name") or blocker["owner_member_id"]
+    reason = (
+        f"[agent-bridge] {blocker['path']} is locked by {who} ({blocker['owner_member_id']}) "
+        f"for about {int(blocker['remaining_seconds'])} more seconds (bridge_lock). "
+        "Do not edit it now: work on other files, ask the holder with bridge_send, or wait "
+        "until bridge_locks no longer lists it."
+    )
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }
+    }
 
 
 def _claim_fresh_antigravity_user_input(

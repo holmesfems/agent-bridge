@@ -21,7 +21,6 @@ from .config import (
 from .hooks import run_hook_stdio
 from .hub import BridgeHub, MemberIdentity, normalize_session_ref, waiter_member_id
 from .launcher import launch_session
-from .server import run_server
 from .watch import watch_messages
 
 
@@ -187,6 +186,20 @@ def _install_claude_plugin(
                     ],
                 }
             ],
+            "PreToolUse": [
+                {
+                    # Checks bridge_lock locks before an edit (Issue #4 Phase 2b).
+                    "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": _format_shell_command(
+                                cmd, prefix_args, ["hook", "claude-code", "PreToolUse"]
+                            ),
+                        }
+                    ],
+                }
+            ],
             "Stop": [
                 {
                     "matcher": "",
@@ -228,6 +241,10 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         os.environ["AGENT_BRIDGE_ROOM"] = args.room
     if args.workspace:
         os.environ["AGENT_BRIDGE_WORKSPACE"] = args.workspace
+    # Imported here: the MCP stack takes ~0.7 s to import, and every hook call (including
+    # PreToolUse on each edit) goes through this module.
+    from .server import run_server
+
     run_server()
     return 0
 

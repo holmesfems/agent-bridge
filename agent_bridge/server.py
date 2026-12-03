@@ -22,7 +22,7 @@ from .config import (
     resolve_room,
 )
 from .hub import BridgeHub, MemberIdentity
-from . import approvals, guards, tasks
+from . import approvals, guards, locks, tasks
 from .launcher import launch_session
 from .watch import watch_messages
 from .proposals import ProposalBoard
@@ -354,6 +354,92 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
                 ident,
             )
         )
+
+    # --- Cooperative file locks (Issue #4 Phase 2b) ---------------------------------
+
+    def _lock_room(room: str | None, workspace: str | None) -> tuple[str, str, MemberIdentity]:
+        resolved_room, resolved_ws = resolve_room(room=room, workspace=workspace)
+        ident = rt.identity()
+        rt.hub.join_room(resolved_room, ident, workspace=resolved_ws, status="active")
+        return resolved_room, resolved_ws, ident
+
+    @mcp.tool()
+    def bridge_lock(
+        paths: list[str],
+        lease_seconds: float = locks.DEFAULT_LOCK_LEASE_SECONDS,
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """Lock files so peers do not edit them at the same time. All or nothing, never waits.
+
+        If any path is locked by someone (or still in lock-delay after a lease ran out),
+        nothing is locked and the conflicts are returned: work on something else and retry.
+        Keep the returned `lock_token`; call bridge_unlock when done. The lock also ends with
+        its lease (default 600 s, max 1800 s). Each path gets a generation number that grows
+        on every lock. This is a lock between agent-bridge peers, not a guarantee that a write
+        is safe.
+
+        Args:
+            paths: Files to lock, relative to the workspace or absolute.
+            lease_seconds: How long the lock lasts unless renewed.
+            room: Optional room ID (defaults to workspace room).
+            workspace: Optional workspace path.
+        """
+        resolved_room, resolved_ws, ident = _lock_room(room, workspace)
+        return _json(
+            locks.lock_paths(
+                rt.hub, resolved_room, ident, paths,
+                workspace=resolved_ws, lease_seconds=lease_seconds,
+            )
+        )
+
+    @mcp.tool()
+    def bridge_unlock(
+        lock_token: str,
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """Release all files of a lock from bridge_lock. Peers can lock them right away.
+
+        Args:
+            lock_token: Token returned by bridge_lock.
+            room: Optional room ID (defaults to workspace room).
+            workspace: Optional workspace path.
+        """
+        resolved_room, _ws, ident = _lock_room(room, workspace)
+        return _json(locks.unlock(rt.hub, resolved_room, ident, lock_token))
+
+    @mcp.tool()
+    def bridge_lock_renew(
+        lock_token: str,
+        lease_seconds: float = locks.DEFAULT_LOCK_LEASE_SECONDS,
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """Extend a lock that has not expired. An expired lock must be taken again with bridge_lock.
+
+        Args:
+            lock_token: Token returned by bridge_lock.
+            lease_seconds: New lease length from now.
+            room: Optional room ID (defaults to workspace room).
+            workspace: Optional workspace path.
+        """
+        resolved_room, _ws, ident = _lock_room(room, workspace)
+        return _json(
+            locks.renew(rt.hub, resolved_room, ident, lock_token, lease_seconds=lease_seconds)
+        )
+
+    @mcp.tool()
+    def bridge_locks(room: str | None = None, workspace: str | None = None) -> str:
+        """List locked files and files in lock-delay in the room (who holds them, until when).
+
+        Args:
+            room: Optional room ID (defaults to workspace room).
+            workspace: Optional workspace path.
+        """
+        resolved_room, _ws, _ident = _lock_room(room, workspace)
+        items = locks.list_locks(rt.hub, resolved_room)
+        return _json({"room": resolved_room, "count": len(items), "locks": items})
 
     @mcp.tool()
     def bridge_watch(
