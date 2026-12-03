@@ -22,9 +22,10 @@ from .config import (
     resolve_room,
 )
 from .hub import BridgeHub, MemberIdentity
-from . import approvals, tasks
+from . import approvals, guards, tasks
 from .launcher import launch_session
 from .watch import watch_messages
+from .proposals import ProposalBoard
 
 INSTRUCTIONS = """\
 agent-bridge connects live AI coding agents (Antigravity, Claude Code, Codex, etc.)
@@ -166,6 +167,14 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
             }
         )
 
+    def _with_lease_warnings(result: dict, ident: MemberIdentity) -> dict:
+        """Add the caller's task leases that are about to run out (Issue #4 jeopardy)."""
+        warnings = guards.leases_in_jeopardy(rt.hub, [ident.member_id])
+        if warnings:
+            result["lease_warnings"] = warnings
+            result["lease_warning"] = guards.format_jeopardy_notice(warnings)
+        return result
+
     @mcp.tool()
     def bridge_send(
         to: str,
@@ -264,7 +273,7 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
             result["replies"] = replies
             result["timed_out"] = len(replies) == 0
 
-        return _json(result)
+        return _json(_with_lease_warnings(result, ident))
 
     @mcp.tool()
     def bridge_inbox(
@@ -296,11 +305,14 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
             mark_read=mark_read,
         )
         return _json(
-            {
-                "room": resolved_room,
-                "count": len(messages),
-                "messages": messages,
-            }
+            _with_lease_warnings(
+                {
+                    "room": resolved_room,
+                    "count": len(messages),
+                    "messages": messages,
+                },
+                ident,
+            )
         )
 
     @mcp.tool()
@@ -332,12 +344,15 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
             mark_read=mark_read,
         )
         return _json(
-            {
-                "room": resolved_room,
-                "count": len(messages),
-                "timed_out": len(messages) == 0,
-                "messages": messages,
-            }
+            _with_lease_warnings(
+                {
+                    "room": resolved_room,
+                    "count": len(messages),
+                    "timed_out": len(messages) == 0,
+                    "messages": messages,
+                },
+                ident,
+            )
         )
 
     @mcp.tool()
@@ -436,6 +451,124 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
                 )
             )
 
+    proposal_board = ProposalBoard(rt.hub)
+
+    def _proposal_room(room: str | None, workspace: str | None) -> tuple[str, MemberIdentity]:
+        resolved_room, resolved_ws = resolve_room(room=room, workspace=workspace)
+        ident = rt.identity()
+        rt.hub.join_room(resolved_room, ident, workspace=resolved_ws, status="active")
+        return resolved_room, ident
+
+    @mcp.tool()
+    def bridge_propose(
+        question: str,
+        participants: list[str],
+        reply_by: float,
+        choices: list[str] | None = None,
+        review_rounds: int = 1,
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """Open a proposal. Give room member handles or IDs and a Unix deadline in seconds.
+
+        Drafts are independent and stay private until everyone submits or the deadline is
+        observed. Supply choices for voting, or omit them for a reasoned proposer decision.
+        Use 0 to skip review. The default is one round.
+        """
+        resolved_room, ident = _proposal_room(room, workspace)
+        return _json(proposal_board.create(
+            resolved_room, ident, question=question, participants=participants, reply_by=reply_by,
+            choices=choices, review_rounds=review_rounds,
+        ))
+
+    @mcp.tool()
+    def bridge_draft(
+        proposal_id: str,
+        body: str,
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """Submit your one private initial draft as a listed participant."""
+        resolved_room, ident = _proposal_room(room, workspace)
+        return _json(proposal_board.draft(resolved_room, ident, proposal_id, body))
+
+    @mcp.tool()
+    def bridge_review(
+        proposal_id: str,
+        review_round: int,
+        body: str = "",
+        evidence: list[str] | None = None,
+        blocking: bool = False,
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """Record one review in the current round. Support blocking objections with evidence.
+
+        Cite a file, test or original source for an objection. Submit an empty review
+        if you have no comments. A later review may resolve an earlier objection.
+        """
+        resolved_room, ident = _proposal_room(room, workspace)
+        return _json(proposal_board.review(
+            resolved_room, ident, proposal_id, review_round, body, evidence, blocking,
+        ))
+
+    @mcp.tool()
+    def bridge_close_review(
+        proposal_id: str,
+        review_round: int,
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """As proposer, close a review round when participants are unavailable."""
+        resolved_room, ident = _proposal_room(room, workspace)
+        return _json(proposal_board.close_review(resolved_room, ident, proposal_id, review_round))
+
+    @mcp.tool()
+    def bridge_vote(
+        proposal_id: str,
+        choice: str,
+        reason: str,
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """Vote once for a listed choice. A completed ballot without a majority escalates."""
+        resolved_room, ident = _proposal_room(room, workspace)
+        return _json(proposal_board.vote(resolved_room, ident, proposal_id, choice, reason))
+
+    @mcp.tool()
+    def bridge_decide(
+        proposal_id: str,
+        reason: str,
+        escalate: bool = False,
+        outcome: str = "",
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """As proposer, give a free-form outcome and reason, or escalate a revealed proposal."""
+        resolved_room, ident = _proposal_room(room, workspace)
+        return _json(proposal_board.decide(
+            resolved_room, ident, proposal_id, reason, escalate=escalate, outcome=outcome,
+        ))
+
+    @mcp.tool()
+    def bridge_proposals(
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """List proposal summaries and reveal any drafts whose deadline has passed."""
+        resolved_room, ident = _proposal_room(room, workspace)
+        return _json(proposal_board.list(resolved_room, ident))
+
+    @mcp.tool()
+    def bridge_proposal(
+        proposal_id: str,
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """Read a proposal. Before reveal only your own draft is visible."""
+        resolved_room, ident = _proposal_room(room, workspace)
+        return _json(proposal_board.get(resolved_room, ident, proposal_id))
+
     def _task_room(room: str | None, workspace: str | None) -> tuple[str, str, MemberIdentity]:
         resolved_room, resolved_ws = resolve_room(room=room, workspace=workspace)
         ident = rt.identity()
@@ -453,12 +586,14 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
     ) -> str:
         """List the room's shared task board (expired claims are returned to 'open' first).
 
-        Each task has `ready` (open and every dependency done) and `unmet_deps`. Pick a ready
-        task and take it with bridge_claim; there is no coordinator handing out work.
+        Each task has `ready` (open and every dependency done), `unmet_deps`, and `stopped_deps`
+        (dependencies that ended in a non-'done' terminal state). Pick a ready task and take it
+        with bridge_claim; there is no coordinator handing out work.
 
         Args:
             room: Optional room ID (defaults to workspace room).
-            status: Only this status: 'open', 'claimed' or 'done'.
+            status: Optional status filter: 'open', 'claimed', 'waiting_user',
+                'waiting_approval', 'done', 'failed', 'canceled', 'rejected', or 'escalated'.
             ready_only: Only tasks that can be claimed now.
             workspace: Optional workspace path.
         """
@@ -523,15 +658,17 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
         task_id: str,
         claim_token: str,
         lease_seconds: int = 600,
+        generation: int | None = None,
         room: str | None = None,
         workspace: str | None = None,
     ) -> str:
-        """Extend your claim on a task (needs the claim_token from bridge_claim)."""
+        """Extend your claim on a task (needs the claim_token and optional generation from bridge_claim)."""
         resolved_room, _, ident = _task_room(room, workspace)
         return _json(
             tasks.renew_task(
                 rt.hub, resolved_room, task_id=task_id, claim_token=claim_token,
-                owner_member_id=ident.member_id, lease_seconds=lease_seconds,
+                owner_member_id=ident.member_id, generation=generation,
+                lease_seconds=lease_seconds,
             )
         )
 
@@ -540,6 +677,7 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
         task_id: str,
         claim_token: str,
         reason: str = "",
+        generation: int | None = None,
         room: str | None = None,
         workspace: str | None = None,
     ) -> str:
@@ -548,7 +686,7 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
         return _json(
             tasks.release_task(
                 rt.hub, resolved_room, task_id=task_id, claim_token=claim_token,
-                owner_member_id=ident.member_id, reason=reason,
+                owner_member_id=ident.member_id, generation=generation, reason=reason,
             )
         )
 
@@ -558,6 +696,7 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
         claim_token: str,
         summary: str = "",
         files: list[str] | None = None,
+        generation: int | None = None,
         room: str | None = None,
         workspace: str | None = None,
     ) -> str:
@@ -568,6 +707,7 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
             claim_token: Token from bridge_claim (an expired claim cannot be completed).
             summary: What was done and how it was checked.
             files: Workspace paths of the result (paths only).
+            generation: Optional per-task fencing generation returned by bridge_claim.
             room: Optional room ID (defaults to workspace room).
             workspace: Optional workspace path.
         """
@@ -575,7 +715,111 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
         return _json(
             tasks.complete_task(
                 rt.hub, resolved_room, task_id=task_id, claim_token=claim_token,
-                sender=ident, summary=summary, files=files, workspace=resolved_ws,
+                sender=ident, generation=generation, summary=summary, files=files,
+                workspace=resolved_ws,
+            )
+        )
+
+    @mcp.tool()
+    def bridge_task_wait(
+        task_id: str,
+        claim_token: str,
+        status: str = "waiting_user",
+        approval_id: str | None = None,
+        reason: str = "",
+        generation: int | None = None,
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """Pause your claimed task in 'waiting_user' or 'waiting_approval' and invalidate its claim.
+
+        Paused tasks are not reclaimed back to 'open' while waiting. For 'waiting_approval',
+        pass the linked approval `req-N` (read-only check via the #13 ledger; if already denied,
+        the task ends immediately as 'rejected').
+
+        Args:
+            task_id: The claimed task to pause.
+            claim_token: Active claim token from bridge_claim.
+            status: 'waiting_user' (default) or 'waiting_approval'.
+            approval_id: Required when status='waiting_approval' (e.g. 'req-12').
+            reason: Why the task is paused and what input/approval is needed.
+            generation: Optional per-task generation from bridge_claim.
+            room: Optional room ID (defaults to workspace room).
+            workspace: Optional workspace path.
+        """
+        resolved_room, resolved_ws, ident = _task_room(room, workspace)
+        return _json(
+            tasks.wait_task(
+                rt.hub, resolved_room, task_id=task_id, claim_token=claim_token,
+                status=status, owner_member_id=ident.member_id, generation=generation,
+                approval_id=approval_id, reason=reason, sender=ident, workspace=resolved_ws,
+            )
+        )
+
+    @mcp.tool()
+    def bridge_task_resume(
+        task_id: str,
+        claim: bool = True,
+        lease_seconds: int = 600,
+        reason: str = "",
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """Resume a paused task ('waiting_user' or 'waiting_approval').
+
+        If 'waiting_approval' is linked to a denied req-N, the task becomes 'rejected' and
+        cannot be resumed. When `claim=True` (default), acquires a fresh claim with a new
+        `claim_token` and incremented `generation`. When `claim=False`, reopens to 'open'.
+
+        Args:
+            task_id: The paused task to resume or reopen.
+            claim: If True (default), immediately claim with a fresh lease; if False, reopen as 'open'.
+            lease_seconds: Claim length in seconds when claim=True (default 600, max 1800).
+            reason: Optional note explaining why it is being resumed or reopened.
+            room: Optional room ID (defaults to workspace room).
+            workspace: Optional workspace path.
+        """
+        resolved_room, _, ident = _task_room(room, workspace)
+        return _json(
+            tasks.resume_task(
+                rt.hub, resolved_room, task_id=task_id,
+                owner_member_id=ident.member_id if claim else None,
+                owner_name=ident.name if claim else "",
+                claim=claim, lease_seconds=lease_seconds, reason=reason,
+            )
+        )
+
+    @mcp.tool()
+    def bridge_task_end(
+        task_id: str,
+        status: str,
+        reason: str = "",
+        claim_token: str | None = None,
+        generation: int | None = None,
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """End a task in a non-'done' terminal state ('failed', 'canceled', 'rejected', or 'escalated').
+
+        Ending a 'claimed' task requires its active `claim_token` (and optional `generation`).
+        Tasks in 'open', 'waiting_user', or 'waiting_approval' can be ended without a token.
+        Downstream tasks depending on this task will stay non-ready and list it in `stopped_deps`.
+
+        Args:
+            task_id: Task to terminate.
+            status: One of 'failed', 'canceled', 'rejected', or 'escalated'.
+            reason: Short summary of why the task ended (e.g. escalation options or failure cause).
+            claim_token: Required when the task is currently 'claimed'.
+            generation: Optional per-task generation check.
+            room: Optional room ID (defaults to workspace room).
+            workspace: Optional workspace path.
+        """
+        resolved_room, resolved_ws, ident = _task_room(room, workspace)
+        return _json(
+            tasks.end_task(
+                rt.hub, resolved_room, task_id=task_id, status=status, reason=reason,
+                claim_token=claim_token, owner_member_id=ident.member_id,
+                generation=generation, sender=ident, workspace=resolved_ws,
             )
         )
 

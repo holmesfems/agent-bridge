@@ -19,9 +19,13 @@ from .config import (
     DEFAULT_MAX_TURNS,
     DEFAULT_STALL_LOOKBACK_SECONDS,
     DEFAULT_STALL_SECONDS,
+    DEFAULT_THREAD_RATE_LIMIT,
+    DEFAULT_THREAD_RATE_WINDOW_SECONDS,
     MAX_ALLOWED_TURNS,
     ONLINE_TTL_SECONDS,
     get_db_path,
+    get_env_float,
+    get_env_int,
     normalize_client,
 )
 
@@ -131,6 +135,11 @@ def _normalize_target(to: str | None) -> str:
     if normalized != lowered:
         return normalized
     return raw
+
+
+def _format_minutes(seconds: float) -> str:
+    minutes = seconds / 60.0
+    return f"{minutes:g} min" if minutes >= 1 else f"{seconds:g} s"
 
 
 def _is_reserved_target(name: str) -> bool:
@@ -964,6 +973,18 @@ class BridgeHub:
                 effective_expect_reply = False
                 turn_limit_warning = True
 
+            thread_rate = None
+            if prev_turn == 0 and effective_expect_reply:
+                thread_rate = self._thread_rate_excess(conn, room, sender.member_id, now)
+                if thread_rate is not None:
+                    opened, limit, window = thread_rate
+                    body = (
+                        f"[agent-bridge notice] The sender opened {opened} new reply-expected threads "
+                        f"in this room within {_format_minutes(window)} (soft limit {limit}). "
+                        "If this is a loop that keeps starting new threads, do not keep it going: "
+                        "stop and summarize for the user.\n" + body
+                    )
+
             cur = conn.execute(
                 """
                 INSERT INTO messages (
@@ -999,7 +1020,38 @@ class BridgeHub:
                 f"Reached final turn ({next_turn}/{effective_cap}); "
                 "expect_reply was forced to false to prevent ping-pong loops."
             )
+        if thread_rate is not None:
+            opened, limit, window = thread_rate
+            out["thread_rate_warning"] = (
+                f"You opened {opened} new reply-expected threads in room '{room}' within "
+                f"{_format_minutes(window)} (soft limit {limit}); the message was sent with a notice "
+                "to the recipient. New threads sidestep max_turns: reply in the existing thread "
+                "(thread_id=...) instead, or stop and summarize for the user."
+            )
         return out
+
+    def _thread_rate_excess(
+        self, conn: sqlite3.Connection, room: str, member_id: str, now: float
+    ) -> tuple[int, int, float] | None:
+        """(opened, limit, window) when this new thread puts ``member_id`` over the soft cap."""
+        limit = get_env_int("AGENT_BRIDGE_THREAD_RATE_LIMIT", DEFAULT_THREAD_RATE_LIMIT)
+        window = get_env_float(
+            "AGENT_BRIDGE_THREAD_RATE_WINDOW_SECONDS", DEFAULT_THREAD_RATE_WINDOW_SECONDS
+        )
+        if limit <= 0 or window <= 0:
+            return None
+        row = conn.execute(
+            """
+            SELECT COUNT(*) AS n FROM messages
+            WHERE room = ? AND from_member_id = ? AND turn = 1 AND expect_reply = 1
+              AND created_at >= ?
+            """,
+            (room, member_id, now - window),
+        ).fetchone()
+        opened = int(row["n"]) + 1
+        if opened <= limit:
+            return None
+        return opened, limit, window
 
     def _matches_recipient(
         self,

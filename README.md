@@ -163,6 +163,44 @@ Antigravity の MCP ツールは既定で確認ダイアログ（`Ask`）が出�
 
 ID の無い「はい」「OK」や、引用された文は記録しません。範囲はいつも Q に書いたものだけで、答えの文で広がることはありません。MCP のツールからは A を書けません（MCP サーバーのプロセスでは記録が拒否されます）。同じパソコンでシェルを使えるエージェントの悪意までは防ぎません。
 
+### 共有タスクボード（Issue #4）
+
+司令塔を置かずに、エージェントが自分でタスクを取って進めるための掲示板です。
+
+| ツール | 役割 |
+| :--- | :--- |
+| `bridge_tasks(room?, status?, ready_only?)` | タスクの一覧。`ready` は着手できるもの、`unmet_deps` はまだ終わっていない依存、`stopped_deps` は `done` 以外で終わった依存 |
+| `bridge_task_create(title, body?, deps?)` | タスクを登録する（依存はあとから変えられない） |
+| `bridge_claim(task_id?, lease_seconds?)` | タスクを取る。`claim_token` と `generation`（世代番号）が返る |
+| `bridge_renew(task_id, claim_token, lease_seconds?, generation?)` | リースを延ばす（どの task ツールを呼んでも延びる） |
+| `bridge_release(task_id, claim_token, reason?, generation?)` | 担当を手放して `open` に戻す |
+| `bridge_complete(task_id, claim_token, summary?, files?, generation?)` | `done` にして掲示板に知らせる |
+| `bridge_task_wait(task_id, claim_token, status, approval_id?, reason?, generation?)` | `waiting_user`（人の答え待ち）か `waiting_approval`（`req-N` の承認待ち）で止める。止めると今の claim は無効になる |
+| `bridge_task_resume(task_id, claim?, lease_seconds?, reason?)` | 止めたタスクを、新しい claim（世代番号 +1）で再開する。`claim=false` なら `open` に戻す |
+| `bridge_task_end(task_id, status, reason?, claim_token?, generation?)` | `failed` / `canceled` / `rejected` / `escalated` で終える |
+
+- **世代番号**：claim のたびに、そのタスクの `generation` が 1 増えます。`renew` / `release` / `complete` などに `generation` を渡すと、古い claim からの操作を断ります。比べるのはタスクごとの番号で、room 全体の番号とは比べません。
+- **止まっている間**：`waiting_user` / `waiting_approval` のタスクは、リースが切れても `open` に戻りません。`waiting_approval` にひも付けた `req-N` が `denied` になると、やり直さずに `rejected` で終わります。期限切れや放置のときは、`resume` / `release` / `end` で明示的にほどきます。
+- タスクのボードは「同じ仕事を二度しない」ためのロックです。作業フォルダのファイルを守るものではありません。
+
+### 提案・独立初稿・レビュー・判定（Issue #4）
+
+議論を長引かせず、少数意見を消さないための流れです。
+
+| ツール | 役割 |
+| :--- | :--- |
+| `bridge_propose(question, participants, reply_by, choices?, review_rounds?)` | 提案を出す。`reply_by` は初稿の締切（Unix 秒）、`review_rounds` の既定は 1 |
+| `bridge_draft(proposal_id, body)` | 互いの案を見ずに初稿を出す。全員がそろうか締切が来るまで、ほかの人の初稿は返らない（提案者にも） |
+| `bridge_review(proposal_id, review_round, body, evidence?, blocking?)` | 開示後のレビュー。止める反論（`blocking`）には根拠（ファイル・テスト・原典の場所）が要る |
+| `bridge_close_review(proposal_id, review_round)` | 提案者がレビューのラウンドを早めに閉じる |
+| `bridge_vote(proposal_id, choice, reason)` | 選択肢があるときの投票（理由つき） |
+| `bridge_decide(proposal_id, reason, escalate?, outcome?)` | 選択肢が無いときに提案者が決める。`escalate=true` で人に返す |
+| `bridge_proposals()` / `bridge_proposal(proposal_id)` | 一覧と詳細 |
+
+- 止める反論が残ったとき、初稿が 1 つも無いとき、投票で過半数が取れないときは `escalated`（人に返す）になります。
+- 初稿・レビュー・票・採否の理由はすべて残ります。
+- 判定はエージェントの合意で、ユーザーの承認ではありません。重い操作には承認台帳の `req-N` が要ります。
+
 ---
 
 ## 自動トリガー・待機リスナーの仕組みと安全ガード
@@ -191,6 +229,12 @@ ID の無い「はい」「OK」や、引用された文は記録しません。
    - 送り手の `SessionStart` / `PreInvocation` / `UserPromptSubmit` フックで 1 メッセージにつき 1 セッション・1 状態ごとに 1 回だけ（`unseen` → `seen_no_reply` に変わったときは改めて）「Peer reply overdue」通知を注入するほか、`bridge_who` および `agent-bridge status --sender <client>` の `awaiting_replies` 欄でも確認できます。
 5. **新規セッション起動クールダウン**：
    - 同一 `(room, target)` への連続起動は既定 30 秒間ブロックし、ウィンドウの多重起動を防ぎます。
+6. **新しいスレッドの立てすぎ（Issue #4）**：
+   - 新しいスレッドを立てると `max_turns` が効かないので、同じメンバーが返事を待つ新しいスレッドを短い時間に立てすぎたら注意を付けます（既定は 10 分で 5 本まで）。
+   - 送信は止めません。送り手の返りに `thread_rate_warning`、相手に届く本文の頭に `[agent-bridge notice]` の 1 行が付きます。返事・FYI・ほかの人のスレッドは数えません。
+7. **タスクのリース残り少ない（jeopardy）**：
+   - 自分が持っているタスクのリースが残り 1/3 を切ると、`bridge_send` / `bridge_inbox` / `bridge_wait` の返り（`lease_warnings`）、ターン開始時のフック、Claude Code の `Stop` フックで知らせます。同じリースについては 1 回だけです。
+   - リースが切れるとほかの人が取り直せるようになり、手元の `claim_token` は使えなくなります。続けるなら `bridge_renew`、やめるなら `bridge_release` してください。
 
 ---
 
@@ -226,6 +270,9 @@ agent-bridge wait --client antigravity --timeout 1800
 | `AGENT_BRIDGE_STALL_SECONDS` | `180` | `expect_reply` メッセージの返信停滞を検知するまでの秒数（`0` で停滞検知を無効化） |
 | `AGENT_BRIDGE_ENABLE_LAUNCH` | `0` | `1` / `true` にすると MCP の `bridge_launch` ツールと `bridge_send(auto_launch=True)` を有効化（既定は無効） |
 | `AGENT_BRIDGE_LAUNCH_COOLDOWN` | `30` | 同一ターゲットの連続起動クールダウン秒数 |
+| `AGENT_BRIDGE_THREAD_RATE_LIMIT` | `5` | 窓の中で、返事を待つ新しいスレッドを何本まで注意なしで立てられるか（`0` で無効） |
+| `AGENT_BRIDGE_THREAD_RATE_WINDOW_SECONDS` | `600` | 上の数を数える窓の秒数 |
+| `AGENT_BRIDGE_LEASE_JEOPARDY_SECONDS` | 未設定 | 設定すると、リース残り少ないの知らせを「リースの 1/3」ではなくこの秒数で出す（`0` で無効）。リースの長さが残っていない古いタスクは 200 秒 |
 
 
 ---
