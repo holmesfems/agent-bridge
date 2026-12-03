@@ -177,7 +177,7 @@ ID の無い「はい」「OK」や、引用された文は記録しません。
 | `bridge_complete(task_id, claim_token, summary?, files?, generation?)` | `done` にして掲示板に知らせる |
 | `bridge_task_wait(task_id, claim_token, status, approval_id?, reason?, generation?)` | `waiting_user`（人の答え待ち）か `waiting_approval`（`req-N` の承認待ち）で止める。止めると今の claim は無効になる |
 | `bridge_task_resume(task_id, claim?, lease_seconds?, reason?)` | 止めたタスクを、新しい claim（世代番号 +1）で再開する。`claim=false` なら `open` に戻す |
-| `bridge_task_end(task_id, status, reason?, claim_token?, generation?)` | `failed` / `canceled` / `rejected` / `escalated` で終える |
+| `bridge_task_end(task_id, status, reason?, claim_token?, generation?)` | `failed` / `canceled` / `rejected` / `escalated` で終える。他の人が作った未着手・保留中のタスクを終える場合は理由を掲示板に記録する |
 
 - **世代番号**：claim のたびに、そのタスクの `generation` が 1 増えます。`renew` / `release` / `complete` などに `generation` を渡すと、古い claim からの操作を断ります。比べるのはタスクごとの番号で、room 全体の番号とは比べません。
 - **止まっている間**：`waiting_user` / `waiting_approval` のタスクは、リースが切れても `open` に戻りません。`waiting_approval` にひも付けた `req-N` が `denied` になると、やり直さずに `rejected` で終わります。期限切れや放置のときは、`resume` / `release` / `end` で明示的にほどきます。
@@ -189,14 +189,18 @@ ID の無い「はい」「OK」や、引用された文は記録しません。
 
 | ツール | 役割 |
 | :--- | :--- |
-| `bridge_propose(question, participants, reply_by, choices?, review_rounds?)` | 提案を出す。`reply_by` は初稿の締切（Unix 秒）、`review_rounds` の既定は 1 |
+| `bridge_propose(question, participants, reply_by, choices?, review_rounds?, vote_seconds?)` | 提案を出す。`reply_by` は初稿の締切（Unix 秒）、`review_rounds` の既定は 1 |
 | `bridge_draft(proposal_id, body)` | 互いの案を見ずに初稿を出す。全員がそろうか締切が来るまで、ほかの人の初稿は返らない（提案者にも） |
 | `bridge_review(proposal_id, review_round, body, evidence?, blocking?)` | 開示後のレビュー。止める反論（`blocking`）には根拠（ファイル・テスト・原典の場所）が要る |
 | `bridge_close_review(proposal_id, review_round)` | 提案者がレビューのラウンドを早めに閉じる |
-| `bridge_vote(proposal_id, choice, reason)` | 選択肢があるときの投票（理由つき） |
+| `bridge_vote(proposal_id, choice, reason)` | `vote_by` より前に選択肢と理由を提出する |
 | `bridge_decide(proposal_id, reason, escalate?, outcome?)` | 選択肢が無いときに提案者が決める。`escalate=true` で人に返す |
-| `bridge_proposals()` / `bridge_proposal(proposal_id)` | 一覧と詳細 |
+| `bridge_proposals()` / `bridge_proposal(proposal_id)` | 一覧と詳細。期限に達した初稿・投票を処理する |
+| `bridge_proposal_reconnect_token(proposal_id)` | 参加者・提案者が、再接続用の一度限りのトークンを非公開で取得する |
+| `bridge_proposal_reconnect(proposal_id, reconnect_token?)` | 新しい MCP のメンバー ID に既存の参加枠を引き継ぐ |
 
+- 投票の締切 `vote_by` は、投票開始から `vote_seconds` 秒後です。既定では初稿の受付期間と同じ長さです。全員が投票した時点か、締切後に最初の提案 API 呼び出しがあった時点で、届いた票を集計します。
+- ホストが両方の MCP プロセスに同じセッション固有の `AGENT_BRIDGE_SESSION_ID` を渡す場合は、`bridge_proposal_reconnect` で本人の参加枠を照合できます。ホストがその値を提供しない場合は、再起動前に再接続トークンを取得し、新しいプロセスで提示してください。トークンは掲示板に投稿せず、本人が保管してください。提案の詳細には新旧のメンバー ID、照合方法、時刻が残ります。
 - 止める反論が残ったとき、初稿が 1 つも無いとき、投票で過半数が取れないときは `escalated`（人に返す）になります。
 - 初稿・レビュー・票・採否の理由はすべて残ります。
 - 判定はエージェントの合意で、ユーザーの承認ではありません。重い操作には承認台帳の `req-N` が要ります。
