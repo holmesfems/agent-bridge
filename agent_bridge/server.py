@@ -22,7 +22,7 @@ from .config import (
     resolve_room,
 )
 from .hub import BridgeHub, MemberIdentity
-from . import approvals, guards, tasks
+from . import approvals, bids, guards, tasks
 from .launcher import launch_session
 from .watch import watch_messages
 from .proposals import ProposalBoard
@@ -822,6 +822,127 @@ def create_server(hub: BridgeHub | None = None) -> _MCPServer:
                 generation=generation, sender=ident, workspace=resolved_ws,
             )
         )
+
+    @mcp.tool()
+    def bridge_cfp(
+        task_id: str,
+        criteria: str = "",
+        reply_by_seconds: int = 300,
+        lease_seconds: int = 600,
+        on_no_bids: str = "open",
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """Open a time-bounded Call for Proposals (CFP) on an open task (FIPA Contract Net).
+
+        Use this only when who takes the task matters (normal work still uses bridge_claim).
+        While a CFP is open, the task enters 'bidding' and regular bridge_claim is rejected.
+        `reply_by_seconds` (bid deadline) and `lease_seconds` (work lease after award) are
+        tracked separately.
+
+        Args:
+            task_id: Ready 'open' task ID to solicit bids for.
+            criteria: What bidders should explain or meet (skills, approach, availability).
+            reply_by_seconds: Deadline window in seconds to accept proposals (default 300).
+            lease_seconds: Work lease duration once awarded (default 600, max 1800).
+            on_no_bids: Fallback if reply-by passes with zero proposals: 'open' or 'escalated'.
+            room: Optional room ID (defaults to workspace room).
+            workspace: Optional workspace path.
+        """
+        resolved_room, resolved_ws, ident = _task_room(room, workspace)
+        return _json(
+            bids.open_cfp(
+                rt.hub, resolved_room, task_id=task_id, manager=ident,
+                criteria=criteria, reply_by_seconds=reply_by_seconds,
+                lease_seconds=lease_seconds, on_no_bids=on_no_bids,
+                workspace=resolved_ws,
+            )
+        )
+
+    @mcp.tool()
+    def bridge_bid(
+        cfp_id: str,
+        action: str = "propose",
+        rationale: str = "",
+        estimate: str = "",
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """Submit a 'propose' or 'refuse' response to an open CFP before its reply-by deadline.
+
+        Args:
+            cfp_id: CFP ID returned by bridge_cfp.
+            action: 'propose' (bid to take the task) or 'refuse' (explicitly decline).
+            rationale: Why you are suited for this task (or why you are declining).
+            estimate: Optional rough effort/time estimate or approach summary.
+            room: Optional room ID (defaults to workspace room).
+            workspace: Optional workspace path.
+        """
+        resolved_room, _, ident = _task_room(room, workspace)
+        return _json(
+            bids.submit_bid(
+                rt.hub, resolved_room, cfp_id=cfp_id, bidder=ident,
+                action=action, rationale=rationale, estimate=estimate,
+            )
+        )
+
+    @mcp.tool()
+    def bridge_award(
+        cfp_id: str,
+        bid_id: str,
+        lease_seconds: int | None = None,
+        reason: str = "",
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """Award an open CFP to one in-deadline proposal (manager only) and assign the task atomically.
+
+        Accepts the winning bid, rejects other proposals, and claims the task (issuing a new
+        claim_token, generation, and work lease) in a single transaction. Only the winning
+        bidder receives `claim_token` (via direct message and bridge_bids).
+
+        Args:
+            cfp_id: Open CFP ID.
+            bid_id: Winning 'propose' bid ID submitted before reply-by.
+            lease_seconds: Optional override for the winner's work lease (separate from reply-by).
+            reason: Optional explanation of why this bid was selected.
+            room: Optional room ID (defaults to workspace room).
+            workspace: Optional workspace path.
+        """
+        resolved_room, resolved_ws, ident = _task_room(room, workspace)
+        return _json(
+            bids.award_bid(
+                rt.hub, resolved_room, cfp_id=cfp_id, bid_id=bid_id, manager=ident,
+                lease_seconds=lease_seconds, reason=reason, workspace=resolved_ws,
+            )
+        )
+
+    @mcp.tool()
+    def bridge_bids(
+        cfp_id: str | None = None,
+        task_id: str | None = None,
+        status: str | None = None,
+        room: str | None = None,
+        workspace: str | None = None,
+    ) -> str:
+        """List CFPs and submitted bids in the room.
+
+        If you won an awarded CFP, `my_claim` on that entry includes your private `claim_token`
+        and `generation`; other members never see your `claim_token`.
+
+        Args:
+            cfp_id: Optional CFP ID filter.
+            task_id: Optional task ID filter.
+            status: Optional CFP status filter ('open', 'awarded', 'expired', 'canceled').
+            room: Optional room ID (defaults to workspace room).
+            workspace: Optional workspace path.
+        """
+        resolved_room, _, ident = _task_room(room, workspace)
+        items = bids.list_cfps(
+            rt.hub, resolved_room, cfp_id=cfp_id, task_id=task_id,
+            status=status, viewer_member_id=ident.member_id,
+        )
+        return _json({"room": resolved_room, "count": len(items), "cfps": items})
 
     @mcp.tool()
     def bridge_request_approval(

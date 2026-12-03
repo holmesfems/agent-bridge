@@ -26,7 +26,7 @@ MIN_LEASE_SECONDS = 0.05
 WAITING_STATUSES: tuple[str, ...] = ("waiting_user", "waiting_approval")
 NON_DONE_TERMINAL_STATUSES: tuple[str, ...] = ("failed", "canceled", "rejected", "escalated")
 TERMINAL_STATUSES: tuple[str, ...] = ("done", *NON_DONE_TERMINAL_STATUSES)
-ALL_STATUSES: tuple[str, ...] = ("open", "claimed", *WAITING_STATUSES, *TERMINAL_STATUSES)
+ALL_STATUSES: tuple[str, ...] = ("open", "bidding", "claimed", *WAITING_STATUSES, *TERMINAL_STATUSES)
 
 TASKS_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -382,6 +382,9 @@ def list_tasks(
     status_filter = status.strip().lower() if status and status.strip() else None
 
     _sync_denied_approvals(hub, room, now=now)
+    from .bids import sync_expired_cfps
+
+    sync_expired_cfps(hub, room, now=now)
 
     with _immediate_tx(hub) as conn:
         _reclaim_expired_in_tx(conn, room, now)
@@ -420,6 +423,9 @@ def claim_task(
     target_id = task_id.strip() if task_id and task_id.strip() else None
 
     _sync_denied_approvals(hub, room, now=now)
+    from .bids import sync_expired_cfps
+
+    sync_expired_cfps(hub, room, now=now)
 
     with _immediate_tx(hub) as conn:
         reclaimed = _reclaim_expired_in_tx(conn, room, now)
