@@ -22,6 +22,22 @@ from .hub import BridgeHub, MemberIdentity
 DEFAULT_LEASE_SECONDS = 600.0
 MAX_LEASE_SECONDS = 1800.0
 MIN_LEASE_SECONDS = 0.05
+RESERVED_LEADER_PREFIX = "leader:"
+
+
+def _is_leader_task_id(task_id: str | None) -> bool:
+    return bool(task_id) and str(task_id).startswith(RESERVED_LEADER_PREFIX)
+
+
+def _reserved_leader_error(task_id: str) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "reserved": True,
+        "error": (
+            f"Task '{task_id}' is a reserved room leader task; "
+            "manage leadership with bridge_lead / bridge_step_down / bridge_leader."
+        ),
+    }
 
 WAITING_STATUSES: tuple[str, ...] = ("waiting_user", "waiting_approval")
 NON_DONE_TERMINAL_STATUSES: tuple[str, ...] = ("failed", "canceled", "rejected", "escalated")
@@ -97,6 +113,13 @@ def ensure_tasks_schema(hub: BridgeHub) -> None:
             conn.execute("ALTER TABLE tasks ADD COLUMN approval_id TEXT")
         if "status_reason" not in cols:
             conn.execute("ALTER TABLE tasks ADD COLUMN status_reason TEXT NOT NULL DEFAULT ''")
+        # Phase 3-B: a leader directive can reserve an open task for one member.
+        if "assigned_to" not in cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN assigned_to TEXT")
+        if "assigned_name" not in cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN assigned_name TEXT")
+        if "assigned_term" not in cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN assigned_term INTEGER")
 
 
 @contextmanager
@@ -138,6 +161,7 @@ def _reclaim_expired_in_tx(conn: sqlite3.Connection, room: str, now: float) -> i
             updated_at = ?
         WHERE room = ?
           AND status = 'claimed'
+          AND id NOT LIKE 'leader:%'
           AND lease_until IS NOT NULL
           AND lease_until <= ?
         """,
@@ -271,6 +295,9 @@ def _row_to_task(
         "generation": int(row["generation"]),
         "approval_id": row["approval_id"],
         "status_reason": str(row["status_reason"] or ""),
+        "assigned_to": row["assigned_to"],
+        "assigned_name": row["assigned_name"],
+        "assigned_term": int(row["assigned_term"]) if row["assigned_term"] is not None else None,
         "version": int(row["version"]),
         "created_by": row["created_by"],
         "result_summary": row["result_summary"],
@@ -325,7 +352,7 @@ def create_task(
         if dep_list:
             placeholders = ",".join("?" for _ in dep_list)
             existing_rows = conn.execute(
-                f"SELECT id FROM tasks WHERE room = ? AND id IN ({placeholders})",
+                f"SELECT id FROM tasks WHERE room = ? AND id NOT LIKE 'leader:%' AND id IN ({placeholders})",
                 (room, *dep_list),
             ).fetchall()
             existing_ids = {str(r["id"]) for r in existing_rows}
@@ -389,7 +416,7 @@ def list_tasks(
     with _immediate_tx(hub) as conn:
         _reclaim_expired_in_tx(conn, room, now)
         rows = conn.execute(
-            "SELECT * FROM tasks WHERE room = ? ORDER BY created_at ASC, id ASC",
+            "SELECT * FROM tasks WHERE room = ? AND id NOT LIKE 'leader:%' ORDER BY created_at ASC, id ASC",
             (room,),
         ).fetchall()
 
@@ -421,6 +448,9 @@ def claim_task(
     ensure_tasks_schema(hub)
     now = time.time() if _now is None else float(_now)
     target_id = task_id.strip() if task_id and task_id.strip() else None
+    if _is_leader_task_id(target_id):
+        assert target_id is not None
+        return _reserved_leader_error(target_id)
 
     _sync_denied_approvals(hub, room, now=now)
     from .bids import sync_expired_cfps
@@ -430,7 +460,7 @@ def claim_task(
     with _immediate_tx(hub) as conn:
         reclaimed = _reclaim_expired_in_tx(conn, room, now)
         rows = conn.execute(
-            "SELECT * FROM tasks WHERE room = ? ORDER BY created_at ASC, id ASC",
+            "SELECT * FROM tasks WHERE room = ? AND id NOT LIKE 'leader:%' ORDER BY created_at ASC, id ASC",
             (room,),
         ).fetchall()
         status_by_id = {str(r["id"]): str(r["status"]) for r in rows}
@@ -455,6 +485,17 @@ def claim_task(
                     "owner_member_id": chosen["owner_member_id"],
                     "error": f"Task '{target_id}' is not open (status={chosen['status']}).",
                 }
+            if chosen["assigned_to"] and chosen["assigned_to"] != owner_id:
+                return {
+                    "ok": False,
+                    "forbidden": True,
+                    "assigned_to": chosen["assigned_to"],
+                    "assigned_term": chosen["assigned_term"],
+                    "error": (
+                        f"Task '{target_id}' is assigned to '{chosen['assigned_name'] or chosen['assigned_to']}' "
+                        f"by the leader (term {chosen['assigned_term']})."
+                    ),
+                }
             deps = _parse_json_list(chosen["deps_json"])
             unmet = [d for d in deps if status_by_id.get(d) != "done"]
             if unmet:
@@ -470,6 +511,8 @@ def claim_task(
         else:
             for r in rows:
                 if r["status"] != "open":
+                    continue
+                if r["assigned_to"] and r["assigned_to"] != owner_id:
                     continue
                 unmet = [d for d in _parse_json_list(r["deps_json"]) if status_by_id.get(d) != "done"]
                 if not unmet:
@@ -498,6 +541,9 @@ def claim_task(
                 generation = generation + 1,
                 approval_id = NULL,
                 status_reason = '',
+                assigned_to = NULL,
+                assigned_name = NULL,
+                assigned_term = NULL,
                 version = version + 1,
                 updated_at = ?
             WHERE id = ?
@@ -605,6 +651,8 @@ def renew_task(
     _now: float | None = None,
 ) -> dict[str, Any]:
     """Extend the lease for an actively claimed task using its ``claim_token`` and ``generation``."""
+    if _is_leader_task_id(task_id):
+        return _reserved_leader_error(task_id)
     lease = _clamp_lease(lease_seconds)
     ensure_tasks_schema(hub)
     now = time.time() if _now is None else float(_now)
@@ -700,6 +748,7 @@ def heartbeat_member_tasks(
                 updated_at = ?
             WHERE room = ?
               AND status = 'claimed'
+              AND id NOT LIKE 'leader:%'
               AND owner_member_id = ?
               AND lease_until > ?
             """,
@@ -720,6 +769,8 @@ def release_task(
     _now: float | None = None,
 ) -> dict[str, Any]:
     """Release a claimed task back to ``open`` status after verifying ``claim_token`` & ``generation``."""
+    if _is_leader_task_id(task_id):
+        return _reserved_leader_error(task_id)
     ensure_tasks_schema(hub)
     now = time.time() if _now is None else float(_now)
     clean_reason = reason.strip() if reason else ""
@@ -804,6 +855,8 @@ def wait_task(
     ``denied``, the task immediately transitions to ``rejected`` instead of waiting.
     """
     target_status = (status or "").strip().lower()
+    if _is_leader_task_id(task_id):
+        return _reserved_leader_error(task_id)
     if target_status not in WAITING_STATUSES:
         return {
             "ok": False,
@@ -961,6 +1014,8 @@ def resume_task(
     immediately acquires a fresh claim (new ``claim_token`` and ``generation + 1``); when
     ``claim=False`` the task is explicitly reopened to ``open``.
     """
+    if _is_leader_task_id(task_id):
+        return _reserved_leader_error(task_id)
     ensure_tasks_schema(hub)
     now = time.time() if _now is None else float(_now)
     clean_reason = reason.strip() if reason else ""
@@ -980,7 +1035,7 @@ def resume_task(
     with _immediate_tx(hub) as conn:
         _reclaim_expired_in_tx(conn, room, now)
         rows = conn.execute(
-            "SELECT * FROM tasks WHERE room = ? ORDER BY created_at ASC, id ASC",
+            "SELECT * FROM tasks WHERE room = ? AND id NOT LIKE 'leader:%' ORDER BY created_at ASC, id ASC",
             (room,),
         ).fetchall()
         status_by_id = {str(r["id"]): str(r["status"]) for r in rows}
@@ -1149,6 +1204,8 @@ def end_task(
     Downstream tasks will remain blocked and list this task under ``stopped_deps``.
     """
     target_status = (status or "").strip().lower()
+    if _is_leader_task_id(task_id):
+        return _reserved_leader_error(task_id)
     if target_status not in NON_DONE_TERMINAL_STATUSES:
         return {
             "ok": False,
@@ -1264,6 +1321,9 @@ def end_task(
                     lease_until = NULL,
                     lease_seconds = NULL,
                     status_reason = ?,
+                    assigned_to = NULL,
+                    assigned_name = NULL,
+                    assigned_term = NULL,
                     version = version + 1,
                     updated_at = ?,
                     completed_at = ?
@@ -1347,6 +1407,8 @@ def complete_task(
     _now: float | None = None,
 ) -> dict[str, Any]:
     """Mark a claimed task ``done`` (fenced by ``claim_token`` & ``generation``) and notify the room."""
+    if _is_leader_task_id(task_id):
+        return _reserved_leader_error(task_id)
     ensure_tasks_schema(hub)
     now = time.time() if _now is None else float(_now)
     clean_summary = summary.strip() if summary else ""

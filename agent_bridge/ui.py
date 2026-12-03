@@ -20,6 +20,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+from . import leader
 from .config import resolve_room
 from .hub import BridgeHub, MemberIdentity
 from .watch import watch_messages
@@ -129,7 +130,7 @@ def _list_tasks_readonly(hub: BridgeHub, room: str) -> list[dict[str, Any]]:
         if not exists:
             return []
         rows = conn.execute(
-            "SELECT * FROM tasks WHERE room = ? ORDER BY created_at ASC, id ASC",
+            "SELECT * FROM tasks WHERE room = ? AND id NOT LIKE 'leader:%' ORDER BY created_at ASC, id ASC",
             (room,),
         ).fetchall()
 
@@ -184,12 +185,14 @@ def _room_state_payload(hub: BridgeHub, room: str, *, limit: int = 100) -> dict[
     messages = hub.get_history(room, limit=clamped_limit)
     members = hub.list_members(room, include_offline=True)
     tasks = _list_tasks_readonly(hub, room)
+    current_leader = leader.get_leader(hub, room)
     next_after_id = messages[-1]["id"] if messages else 0
     return {
         "room": room,
         "messages": messages,
         "members": members,
         "tasks": tasks,
+        "leader": current_leader,
         "next_after_id": next_after_id,
     }
 
@@ -526,6 +529,7 @@ class BridgeUIRequestHandler(BaseHTTPRequestHandler):
                     "room": room,
                     "members": self.server.hub.list_members(room, include_offline=True),
                     "tasks": _list_tasks_readonly(self.server.hub, room),
+                    "leader": leader.get_leader(self.server.hub, room),
                 }
                 digest = json.dumps(state_snap, ensure_ascii=False, sort_keys=True)
                 if digest != last_state_digest:
@@ -1111,6 +1115,23 @@ UI_HTML = r"""<!DOCTYPE html>
   .badge-ready { color: var(--green); border-color: rgba(52, 211, 153, 0.4); }
   .badge-claimed { color: var(--yellow); border-color: rgba(251, 191, 36, 0.4); }
   .badge-done { color: var(--accent); border-color: rgba(91, 140, 255, 0.4); }
+  .badge-leader { color: var(--yellow); border-color: rgba(251, 191, 36, 0.5); font-weight: 600; }
+  .leader-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--yellow);
+    padding: 2px 9px;
+    border-radius: 999px;
+    background: var(--bg-elevated);
+    border: 1px solid rgba(251, 191, 36, 0.45);
+  }
+  .leader-badge.delay {
+    color: var(--text-secondary);
+    border-color: var(--border);
+  }
   @media (max-width: 980px) {
     .layout { grid-template-columns: 200px minmax(0, 1fr); }
     .sidebar-right { display: none; }
@@ -1136,6 +1157,7 @@ UI_HTML = r"""<!DOCTYPE html>
       <div class="chat-header-left">
         <span id="currentRoomTitle" class="chat-room-title">Select a room</span>
         <span class="live-indicator"><span id="liveDot" class="dot reconnecting"></span><span id="liveLabel">connecting</span></span>
+        <span id="leaderBadge" class="leader-badge" style="display:none;"></span>
         <button id="threadFilterBadge" class="icon-btn" type="button" style="display:none;"></button>
       </div>
       <div class="chat-filters">
@@ -1226,6 +1248,7 @@ UI_HTML = r"""<!DOCTYPE html>
     messageIds: new Set(),
     members: [],
     tasks: [],
+    leader: null,
     nextAfterId: 0,
     threadFilter: "",
     searchQuery: "",
@@ -1240,6 +1263,7 @@ UI_HTML = r"""<!DOCTYPE html>
     currentRoomTitle: document.getElementById("currentRoomTitle"),
     liveDot: document.getElementById("liveDot"),
     liveLabel: document.getElementById("liveLabel"),
+    leaderBadge: document.getElementById("leaderBadge"),
     threadFilterBadge: document.getElementById("threadFilterBadge"),
     searchInput: document.getElementById("searchInput"),
     timeline: document.getElementById("timeline"),
@@ -1328,6 +1352,37 @@ UI_HTML = r"""<!DOCTYPE html>
     }
   }
 
+  function formatDuration(seconds) {
+    const secs = Math.max(0, Math.round(Number(seconds || 0)));
+    if (secs >= 60) {
+      const mins = Math.floor(secs / 60);
+      const rem = secs % 60;
+      return mins + "m" + String(rem).padStart(2, "0") + "s";
+    }
+    return secs + "s";
+  }
+
+  function renderLeader() {
+    const ld = state.leader;
+    if (ld && ld.has_leader) {
+      const who = ld.handle || ld.name || ld.member_id || "unknown";
+      const rem = ld.lease_remaining_seconds !== null && ld.lease_remaining_seconds !== undefined
+        ? " · " + formatDuration(ld.lease_remaining_seconds)
+        : "";
+      dom.leaderBadge.className = "leader-badge";
+      dom.leaderBadge.textContent = "Leader: " + who + " (term " + ld.term + rem + ")";
+      dom.leaderBadge.style.display = "inline-flex";
+    } else if (ld && ld.in_lock_delay) {
+      const rem = formatDuration(ld.lock_delay_remaining_seconds);
+      dom.leaderBadge.className = "leader-badge delay";
+      dom.leaderBadge.textContent = "Leader: lock-delay (" + rem + ")";
+      dom.leaderBadge.style.display = "inline-flex";
+    } else {
+      dom.leaderBadge.textContent = "";
+      dom.leaderBadge.style.display = "none";
+    }
+  }
+
   function renderMembers() {
     dom.memberList.replaceChildren();
     const order = { active: 0, waiting: 1, idle: 2, offline: 3 };
@@ -1360,6 +1415,9 @@ UI_HTML = r"""<!DOCTYPE html>
       const sub = el("div", "member-sub");
       sub.appendChild(el("span", "dot " + (m.status || "offline")));
       sub.appendChild(el("span", "", (m.status || "offline") + " · " + m.client));
+      if (state.leader && state.leader.has_leader && state.leader.member_id === m.member_id) {
+        sub.appendChild(el("span", "pill badge-leader", "leader · term " + state.leader.term));
+      }
       info.appendChild(sub);
       item.appendChild(info);
 
@@ -1892,8 +1950,16 @@ UI_HTML = r"""<!DOCTYPE html>
       if (isStale()) return;
       try {
         const snap = JSON.parse(ev.data);
+        let leaderUpdated = false;
+        if (Object.prototype.hasOwnProperty.call(snap, "leader")) {
+          state.leader = snap.leader || null;
+          renderLeader();
+          leaderUpdated = true;
+        }
         if (Array.isArray(snap.members)) {
           state.members = snap.members;
+          renderMembers();
+        } else if (leaderUpdated) {
           renderMembers();
         }
         if (Array.isArray(snap.tasks)) {
@@ -1921,6 +1987,7 @@ UI_HTML = r"""<!DOCTYPE html>
     state.messageIds = new Set();
     state.members = [];
     state.tasks = [];
+    state.leader = null;
     state.nextAfterId = 0;
 
     dom.threadFilterBadge.style.display = "none";
@@ -1929,6 +1996,7 @@ UI_HTML = r"""<!DOCTYPE html>
     dom.toSelect.value = "all";
     dom.currentRoomTitle.textContent = "# " + room;
     renderRooms();
+    renderLeader();
     renderMembers();
     renderTasks();
     renderTimeline(true);
@@ -1946,7 +2014,9 @@ UI_HTML = r"""<!DOCTYPE html>
       state.messageIds = new Set(state.messages.map((m) => m.id));
       state.members = Array.isArray(data.members) ? data.members : [];
       state.tasks = Array.isArray(data.tasks) ? data.tasks : [];
+      state.leader = data.leader || null;
       state.nextAfterId = Number(data.next_after_id || 0);
+      renderLeader();
       renderMembers();
       renderTasks();
       renderTimeline(true);
